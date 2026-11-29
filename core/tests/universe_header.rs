@@ -381,3 +381,45 @@ fn required_engine_marker_loss_reports_corrupt_in_both_open_modes() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn bootstrap_registry_read_permission_failure_reports_io_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const PROBE: &str = "VSDB_V18_BOOTSTRAP_IO_PROBE";
+    if let Some(dir) = std::env::var_os(PROBE) {
+        let err = vsdb_configure(VsdbOptions::new(dir)).unwrap_err();
+        assert!(matches!(err, VsdbError::Io(_)), "expected Io, got {err:?}");
+        return;
+    }
+
+    let root = std::env::temp_dir()
+        .join(format!("vsdb-v18-bootstrap-io-{}", rand::random::<u128>()));
+    let system = root.join("__SYSTEM__");
+    fs::create_dir_all(&system).unwrap();
+    fs::write(system.join("format_version"), b"18").unwrap();
+    let registry = system.join("__namespaces__");
+    fs::write(&registry, b"VSNREG02\x01\x00").unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o000)).unwrap();
+
+    if fs::File::open(&registry).is_ok() {
+        // Privileged process bypasses mode 000; clean up and skip.
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "bootstrap_registry_read_permission_failure_reports_io_error",
+            "--nocapture",
+        ])
+        .env(PROBE, &root)
+        .output()
+        .unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(out.status.success(), "{out:?}");
+}

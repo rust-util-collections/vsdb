@@ -432,11 +432,12 @@ pub(super) fn check_registry_at(base: &Path) -> Result<()> {
 pub(super) fn bootstrap_files_valid(base: &Path) -> Result<bool> {
     let registry = base.join(NS_REGISTRY_REL_PATH);
     if registry.try_exists()? {
-        let Ok(reg) = read_registry(base) else {
-            return Ok(false);
-        };
-        if reg.next_id != 1 || !reg.entries.is_empty() {
-            return Ok(false);
+        match read_registry(base) {
+            Ok(reg) if reg.next_id == 1 && reg.entries.is_empty() => {}
+            Ok(_) | Err(VsdbError::Corrupt { .. } | VsdbError::Namespace { .. }) => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
         }
     }
     let ceiling = base.join("__SYSTEM__/__prefix_ceiling__");
