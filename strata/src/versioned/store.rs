@@ -197,6 +197,21 @@ pub(super) struct Edits {
     pub(super) retire: Vec<NodeId>,
 }
 impl Edits {
+    pub(super) fn advance_header(
+        &mut self,
+        mut hdr: Header,
+        next_id: u64,
+    ) -> Result<u64> {
+        hdr.generation = hdr
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| corrupt("version store generation exhausted"))?;
+        hdr.next_id = next_id;
+        self.rows
+            .insert(HEADER.to_vec(), Some(hdr.bytes().to_vec()));
+        Ok(hdr.generation)
+    }
+
     pub(super) fn write_head(&mut self, branch: BranchId, head: BranchHead) {
         self.rows
             .insert(row(HEAD, branch.raw()).to_vec(), Some(head.bytes()));

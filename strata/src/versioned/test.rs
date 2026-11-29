@@ -4946,7 +4946,6 @@ type PublicationHook = Box<dyn FnOnce() -> crate::Result<()>>;
 thread_local! {
     static PUBLICATION_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
     static AFTER_PUBLICATION_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
-    static RECLAIM_PAGE_SWEEP_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
 }
 pub(crate) fn before_tree_publication() -> crate::Result<()> {
     PUBLICATION_HOOK.take().map_or(Ok(()), |hook| hook())
@@ -4954,12 +4953,8 @@ pub(crate) fn before_tree_publication() -> crate::Result<()> {
 pub(crate) fn after_tree_publication() -> crate::Result<()> {
     AFTER_PUBLICATION_HOOK.take().map_or(Ok(()), |hook| hook())
 }
-pub(crate) fn after_reclaim_page_sweep() -> crate::Result<()> {
-    RECLAIM_PAGE_SWEEP_HOOK.take().map_or(Ok(()), |hook| hook())
-}
 
-#[test]
-fn interrupted_page_sweep_does_not_keep_a_commit_row() {
+fn map_with_unreachable_commit() -> (VerMap<u32, u32>, CommitId, CommitId) {
     let mut map = VerMap::<u32, u32>::new();
     let main = map.main_branch();
     map.insert(main, &1, &10).unwrap();
@@ -4975,14 +4970,24 @@ fn interrupted_page_sweep_does_not_keep_a_commit_row() {
     map.tree.nodes.remove(row(HEAD, side.raw()));
     map.tree.nodes.try_sync_wal().unwrap();
     assert_eq!(map.at(orphan).unwrap().get(&2), Some(20));
+    (map, live, orphan)
+}
 
-    RECLAIM_PAGE_SWEEP_HOOK.set(Some(Box::new(|| {
+#[test]
+fn interrupted_repair_leaves_only_unreachable_pages() {
+    use crate::basic::persistent_btree::object_key;
+    let (mut map, live, orphan) = map_with_unreachable_commit();
+    let id = map.save_meta().unwrap();
+    let main = map.main_branch();
+    let orphan_page = object_key(map.get_commit(orphan).unwrap().root);
+    AFTER_PUBLICATION_HOOK.set(Some(Box::new(|| {
         Err(VsdbError::Io(std::io::Error::other(
-            "injected page sweep failure",
+            "interrupted after the synchronous repair batch",
         )))
     })));
     assert!(matches!(map.verify_and_gc(), Err(VsdbError::Io(_))));
     assert!(map.get_commit(orphan).is_none());
+    assert!(map.tree.nodes.contains_key(orphan_page));
     assert!(matches!(
         map.at(orphan),
         Err(VsdbError::CommitNotFound { .. })
@@ -4990,11 +4995,98 @@ fn interrupted_page_sweep_does_not_keep_a_commit_row() {
     assert_eq!(map.get(main, &1).unwrap(), Some(10));
     assert_eq!(map.at(live).unwrap().get(&1), Some(10));
 
-    let stats = map.verify_and_gc().unwrap();
-    assert_eq!(stats.removed_commits, 0);
-    assert!(map.get_commit(orphan).is_none());
+    drop(map);
+    let mut map = VerMap::<u32, u32>::from_meta(id).unwrap();
+    assert!(!map.tree.nodes.contains_key(orphan_page));
+    assert_eq!(map.verify_and_gc().unwrap().removed_commits, 0);
     assert_eq!(map.get(main, &1).unwrap(), Some(10));
     assert_eq!(map.at(live).unwrap().get(&1), Some(10));
+}
+
+#[test]
+fn writable_reopen_sweeps_orphans_outside_a_valid_checkpoint() {
+    use crate::basic::persistent_btree::object_key;
+    let (mut map, live, orphan) = map_with_unreachable_commit();
+    let orphan_commit = map.get_commit(orphan).unwrap();
+    let key = object_key(orphan_commit.root);
+    let page = map.tree.nodes.get(key).unwrap();
+    let id = map.save_meta().unwrap();
+    map.verify_and_gc().unwrap();
+    map.flush().unwrap();
+    // The checkpoint covers every live root. It cannot describe orphaned
+    // objects left alongside that graph, so writable repair must sweep them.
+    let mut batch = map.tree.nodes.batch();
+    batch.insert(row(COMMIT, orphan.raw()), orphan_commit.bytes());
+    batch.insert(key, page);
+    batch.commit_sync().unwrap();
+    drop(map);
+
+    let reopened = VerMap::<u32, u32>::from_meta(id).unwrap();
+    assert!(reopened.get_commit(orphan).is_none());
+    assert!(!reopened.tree.nodes.contains_key(key));
+    assert_eq!(reopened.at(live).unwrap().get(&1), Some(10));
+}
+
+fn repair_legacy_orphan_after(fail: impl FnOnce(&mut VerMap<u32, u32>)) {
+    use crate::basic::persistent_btree::object_key;
+    let (mut map, live, orphan) = map_with_unreachable_commit();
+    // Older recovery could delete this page and leave the orphan commit row.
+    let page = object_key(map.get_commit(orphan).unwrap().root);
+    map.tree.nodes.remove(page);
+    map.tree.nodes.try_sync_wal().unwrap();
+    fail(&mut map);
+    assert!(map.get_commit(orphan).is_some());
+    assert_eq!(map.verify_and_gc().unwrap().removed_commits, 1);
+    assert!(matches!(
+        map.at(orphan),
+        Err(VsdbError::CommitNotFound { commit_id }) if commit_id == orphan
+    ));
+    let main = map.main_branch();
+    map.insert(main, &1, &11).unwrap();
+    assert_eq!(map.get(main, &1).unwrap(), Some(11));
+    assert_eq!(map.at(live).unwrap().get(&1), Some(10));
+}
+
+#[test]
+fn repair_legacy_orphan_retries_a_failed_publication() {
+    repair_legacy_orphan_after(|map| {
+        PUBLICATION_HOOK.set(Some(Box::new(|| {
+            Err(VsdbError::Io(std::io::Error::other(
+                "one-time repair failure",
+            )))
+        })));
+        assert!(matches!(map.verify_and_gc(), Err(VsdbError::Io(_))));
+    });
+}
+
+#[test]
+fn repair_legacy_orphan_after_rejected_bulk_load() {
+    repair_legacy_orphan_after(|map| {
+        assert!(matches!(
+            map.bulk_load(map.main_branch(), [(2, 20), (1, 10)]),
+            Err(VsdbError::InvalidConfig { .. })
+        ));
+    });
+}
+
+#[test]
+fn repair_preserves_a_snapshot_acquired_during_publication() {
+    use crate::basic::persistent_btree::object_key;
+    let (mut map, _, orphan) = map_with_unreachable_commit();
+    let page = object_key(map.get_commit(orphan).unwrap().root);
+    let reader = map.reader();
+    let (send, receive) = std::sync::mpsc::channel();
+    PUBLICATION_HOOK.set(Some(Box::new(move || {
+        send.send(reader.at(orphan)?).unwrap();
+        Ok(())
+    })));
+    assert_eq!(map.verify_and_gc().unwrap().removed_commits, 1);
+    let snapshot = receive.try_recv().unwrap();
+    assert!(map.get_commit(orphan).is_none());
+    assert_eq!(snapshot.get(&2), Some(20));
+    drop(snapshot);
+    map.verify_and_gc().unwrap();
+    assert!(!map.tree.nodes.contains_key(page));
 }
 
 #[test]

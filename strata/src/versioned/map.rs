@@ -95,8 +95,9 @@ pub(crate) struct BranchRoots {
 /// - On a writable store, [`flush`](Self::flush) and [`close`](Self::close)
 ///   save a checksummed, generation-bound `[0x07]` reference checkpoint.
 ///   Ordinary reopen checks the commit graph, root page headers and ID
-///   ceilings. A valid checkpoint without retirement or staging markers can
-///   supply the object reference counts. Otherwise reopen recounts them.
+///   ceilings. A valid checkpoint can supply the object reference counts.
+///   Retirement or staging markers and writable repairs of orphan commits
+///   require a recount.
 ///   Use [`from_meta_verified`](Self::from_meta_verified) for deep validation.
 ///
 /// # Read-only mode
@@ -319,22 +320,19 @@ impl<K, V> VerMap<K, V> {
 
     pub(super) fn publish(
         &mut self,
-        mut hdr: Header,
+        hdr: Header,
         mut edits: Edits,
         sync: bool,
     ) -> Result<()> {
         self.tree.ensure_healthy_refs()?;
-        let Some(generation) = hdr.generation.checked_add(1) else {
-            self.tree.abandon_staged();
-            self.tree.mark_refs_poisoned();
-            let _ = self.restore_visible_refs();
-            return Err(corrupt("version store generation exhausted"));
-        };
-        hdr.generation = generation;
-        hdr.next_id = self.tree.next_id();
-        edits
-            .rows
-            .insert(HEADER.to_vec(), Some(hdr.bytes().to_vec()));
+        let generation =
+            edits
+                .advance_header(hdr, self.tree.next_id())
+                .inspect_err(|_| {
+                    self.tree.abandon_staged();
+                    self.tree.mark_refs_poisoned();
+                    let _ = self.restore_visible_refs();
+                })?;
         if let Err((err, cleanup)) = self.tree.publish(
             edits.rows,
             &edits.heads,
