@@ -2066,3 +2066,96 @@ fn branch_head_cache_policy_covers_warm_missing_decode_and_poisoned_states() {
     assert_eq!(refs.resolve_branch_reader(&reader, b1).unwrap(), updated);
     assert!(refs.heads.is_empty());
 }
+
+#[test]
+fn count_nodes_with_expands_shared_subtrees_once_and_accumulates_pins() {
+    let graph: HashMap<NodeId, Vec<NodeId>> = HashMap::from([
+        (10, vec![4, 5]),
+        (11, vec![5, 6]),
+        (5, vec![2, 3]),
+        (2, vec![]),
+        (3, vec![]),
+        (4, vec![]),
+        (6, vec![]),
+    ]);
+    let mut reads: HashMap<NodeId, usize> = HashMap::new();
+    let mut counts = HashMap::new();
+
+    super::count_nodes_with(
+        &mut counts,
+        [(EMPTY_ROOT, 2), (99, 0), (10, 1), (11, 1)].into_iter(),
+        |id| {
+            *reads.entry(id).or_default() += 1;
+            Ok(graph.get(&id).cloned())
+        },
+    )
+    .unwrap();
+    super::count_nodes_with(&mut counts, [(5, 3), (EMPTY_ROOT, 1)].into_iter(), |id| {
+        *reads.entry(id).or_default() += 1;
+        Ok(graph.get(&id).cloned())
+    })
+    .unwrap();
+
+    assert_eq!(counts.len(), 7);
+    assert!(!counts.contains_key(&EMPTY_ROOT));
+    assert!(!counts.contains_key(&99));
+    assert_eq!(counts[&10].ref_count, 1);
+    assert_eq!(counts[&11].ref_count, 1);
+    assert_eq!(counts[&5].ref_count, 5);
+    for leaf in [2, 3, 4, 6] {
+        assert_eq!(counts[&leaf].ref_count, 1);
+    }
+    for id in [2, 3, 4, 5, 6, 10, 11] {
+        assert_eq!(
+            reads.get(&id),
+            Some(&1),
+            "node {id} expanded more than once"
+        );
+    }
+
+    let mut tree = PersistentBTree::new();
+    let mut r1 = EMPTY_ROOT;
+    for k in 0..256u32 {
+        r1 = tree.insert(r1, &k.to_be_bytes(), &k.to_le_bytes());
+    }
+    let r2 = tree.insert(r1, &0u32.to_be_bytes(), &999u32.to_le_bytes());
+    let live_counts = tree.required_node_refs(&[r1, r2]).unwrap();
+    let view = tree.nodes.read_view();
+    let mut view_counts = HashMap::new();
+    super::persist::count_nodes_in_view(
+        &view,
+        &mut view_counts,
+        [(r1, 1), (r2, 1)].into_iter(),
+    )
+    .unwrap();
+    assert_eq!(live_counts.len(), view_counts.len());
+    for (id, node) in &live_counts {
+        assert_eq!(view_counts[id].ref_count, node.ref_count);
+        assert_eq!(view_counts[id].children, node.children);
+    }
+    assert!(
+        live_counts.values().any(|n| n.ref_count == 2),
+        "COW roots must share internal or leaf nodes"
+    );
+}
+
+#[test]
+fn count_nodes_with_reports_missing_nodes_and_overflow() {
+    let mut counts = HashMap::new();
+    let err = super::count_nodes_with(&mut counts, [(7, 1)].into_iter(), |id| {
+        Ok(if id == 7 { Some(vec![3]) } else { None })
+    })
+    .unwrap_err();
+    assert!(matches!(err, VsdbError::Corrupt { ref detail } if detail.contains('3')));
+
+    let mut overflow = HashMap::new();
+    super::count_nodes_with(&mut overflow, [(4, u32::MAX)].into_iter(), |_| {
+        Ok(Some(Vec::new()))
+    })
+    .unwrap();
+    let err = super::count_nodes_with(&mut overflow, [(4, 1)].into_iter(), |_| {
+        panic!("already-counted node must not reload children")
+    })
+    .unwrap_err();
+    assert!(matches!(err, VsdbError::Corrupt { .. }));
+}

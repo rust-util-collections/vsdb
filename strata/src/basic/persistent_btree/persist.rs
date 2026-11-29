@@ -745,38 +745,16 @@ impl TreeRuntime {
     }
 }
 
-fn count_nodes_in_view(
+pub(super) fn count_nodes_in_view(
     view: &MapxRawReadView<'_>,
     counts: &mut HashMap<NodeId, NodeRef>,
     roots: impl Iterator<Item = (NodeId, u32)>,
 ) -> Result<()> {
-    let mut queue: Vec<_> = roots.filter(|&(id, _)| id != EMPTY_ROOT).collect();
-    while let Some((id, owners)) = queue.pop() {
-        if let Some(node) = counts.get_mut(&id) {
-            node.ref_count = node.ref_count.checked_add(owners).ok_or_else(|| {
-                VsdbError::Corrupt {
-                    detail: "B+ tree reference count overflow".into(),
-                }
-            })?;
-            continue;
-        }
-        let children = view
-            .try_get_with(object_key(id), |raw| {
-                PersistentBTree::checked_edges(id, raw)
-            })?
-            .ok_or_else(|| VsdbError::Corrupt {
-                detail: format!("missing reachable B+ tree node {id}"),
-            })?;
-        queue.extend(children.iter().map(|&child| (child, 1)));
-        counts.insert(
-            id,
-            NodeRef {
-                ref_count: owners,
-                children,
-            },
-        );
-    }
-    Ok(())
+    count_nodes_with(counts, roots, |id| {
+        view.try_get_with(object_key(id), |raw| {
+            PersistentBTree::checked_edges(id, raw)
+        })
+    })
 }
 
 fn collect_unowned_subtree(

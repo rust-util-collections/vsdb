@@ -1772,33 +1772,10 @@ impl PersistentBTree {
         counts: &mut HashMap<NodeId, NodeRef>,
         roots: impl Iterator<Item = (NodeId, u32)>,
     ) -> Result<()> {
-        let mut queue: Vec<_> = roots.filter(|&(id, _)| id != EMPTY_ROOT).collect();
-        while let Some((id, owners)) = queue.pop() {
-            if let Some(node) = counts.get_mut(&id) {
-                node.ref_count =
-                    node.ref_count.checked_add(owners).ok_or_else(|| {
-                        VsdbError::Corrupt {
-                            detail: "B+ tree reference count overflow".into(),
-                        }
-                    })?;
-                continue;
-            }
-            let children = self
-                .nodes
-                .try_get_with(object_key(id), |raw| Self::checked_edges(id, raw))?
-                .ok_or_else(|| VsdbError::Corrupt {
-                    detail: format!("missing reachable B+ tree node {id}"),
-                })?;
-            queue.extend(children.iter().map(|&child| (child, 1)));
-            counts.insert(
-                id,
-                NodeRef {
-                    ref_count: owners,
-                    children,
-                },
-            );
-        }
-        Ok(())
+        count_nodes_with(counts, roots, |id| {
+            self.nodes
+                .try_get_with(object_key(id), |raw| Self::checked_edges(id, raw))
+        })
     }
 
     pub(crate) fn finish_ref_counts(
@@ -1978,6 +1955,41 @@ impl PersistentBTree {
             staged_start: None,
         })
     }
+}
+
+pub(super) fn count_nodes_with(
+    counts: &mut HashMap<NodeId, NodeRef>,
+    roots: impl Iterator<Item = (NodeId, u32)>,
+    mut load_children: impl FnMut(NodeId) -> Result<Option<Vec<NodeId>>>,
+) -> Result<()> {
+    let mut queue: Vec<_> = roots
+        .filter(|&(id, owners)| id != EMPTY_ROOT && owners > 0)
+        .collect();
+    while let Some((id, owners)) = queue.pop() {
+        if id == EMPTY_ROOT || owners == 0 {
+            continue;
+        }
+        if let Some(node) = counts.get_mut(&id) {
+            node.ref_count = node.ref_count.checked_add(owners).ok_or_else(|| {
+                VsdbError::Corrupt {
+                    detail: "B+ tree reference count overflow".into(),
+                }
+            })?;
+            continue;
+        }
+        let children = load_children(id)?.ok_or_else(|| VsdbError::Corrupt {
+            detail: format!("missing reachable B+ tree node {id}"),
+        })?;
+        queue.extend(children.iter().map(|&child| (child, 1)));
+        counts.insert(
+            id,
+            NodeRef {
+                ref_count: owners,
+                children,
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Opaque reference-count state retained by version store readers.
