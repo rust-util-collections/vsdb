@@ -1,3 +1,5 @@
+#[path = "../../tools/dev/legacy_budget.rs"]
+mod legacy_budget;
 #[path = "../tests/common/scratch.rs"]
 mod scratch;
 
@@ -9,7 +11,7 @@ fn main() {
     // Isolate from $HOME/.vsdb before the first engine touch.
     let dir = scratch::database_dir();
     let mut opts = vsdb::VsdbOptions::new(&dir);
-    if let Some(mb) = units::legacy_budget::budget_mb() {
+    if let Some(mb) = legacy_budget::budget_mb() {
         opts = opts.with_mem_budget_mb(mb);
     }
     vsdb::vsdb_configure(opts).unwrap();

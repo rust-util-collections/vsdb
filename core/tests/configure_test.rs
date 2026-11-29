@@ -1,3 +1,6 @@
+#[path = "../../tools/dev/legacy_budget.rs"]
+mod legacy_budget;
+
 use std::{env, fs, path::PathBuf, process::Command};
 use vsdb_core::{
     MapxRaw, Namespace, VsdbError, VsdbOptions, vsdb_configure, vsdb_get_base_dir,
@@ -403,4 +406,39 @@ fn traverse_only_ancestor_does_not_block_durable_dir_creation() {
 
     fs::set_permissions(&restricted, fs::Permissions::from_mode(0o755)).unwrap();
     fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
+fn legacy_budget_honors_explicit_env_override_in_child_process() {
+    const CHILD_MODE: &str = "VSDB_LEGACY_BUDGET_PROBE";
+    if let Some(mode) = env::var_os(CHILD_MODE) {
+        if mode == "override" {
+            assert_eq!(legacy_budget::budget_mb(), None);
+        } else {
+            assert!(legacy_budget::budget_mb().is_some_and(|mb| mb >= 1));
+        }
+        return;
+    }
+
+    for mode in ["override", "detect"] {
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "legacy_budget_honors_explicit_env_override_in_child_process",
+            "--nocapture",
+        ])
+        .env(CHILD_MODE, mode);
+        if mode == "override" {
+            cmd.env("VSDB_MEM_BUDGET_MB", "256");
+        } else {
+            cmd.env_remove("VSDB_MEM_BUDGET_MB");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "mode {mode} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

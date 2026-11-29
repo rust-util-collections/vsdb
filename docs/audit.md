@@ -22,8 +22,8 @@
 
 ### [MEDIUM] platform support: memory-sizing constants overflow on 32-bit targets
 
-- **Where**: `core/src/common/engine/mmdb.rs` (`effective_mem_budget_semantics`) and both `benches/units/legacy_budget.rs` helpers in `core` and `strata`.
-- **What**: The budget test expects `64 * G` bytes in a `usize`. Both benchmark helpers use `1usize << 60` when interpreting a cgroup limit. These expressions overflow on 32-bit targets.
+- **Where**: `core/src/common/engine/mmdb.rs` (`effective_mem_budget_semantics`) and `tools/dev/legacy_budget.rs` (`parse_cgroup_limit`).
+- **What**: The budget test expects `64 * G` bytes in a `usize`. The shared benchmark helper uses `1usize << 60` when interpreting a cgroup limit. These expressions overflow on 32-bit targets.
 - **Reason**: Both expressions fit on the supported `x86_64` and `aarch64` targets. See the [platform policy](ai/compatibility-policy.md#supported-architectures).
 
 ---

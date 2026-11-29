@@ -1,12 +1,11 @@
 #![cfg(unix)]
 
+#[path = "../../tools/dev/read_only.rs"]
+mod read_only;
+
 use std::{
-    collections::BTreeMap,
     env, fs,
-    os::unix::fs::PermissionsExt,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
-    process::Command,
 };
 use vsdb_core::{
     InstanceId, MapxRaw, Namespace, OpenMode, VsdbError, VsdbOptions, vsdb_configure,
@@ -15,95 +14,17 @@ use vsdb_core::{
 
 const HELPER_BASE: &str = "VSDB_READ_ONLY_HELPER_BASE";
 
-fn helper_base() -> Option<PathBuf> {
-    env::var_os(HELPER_BASE).map(PathBuf::from)
-}
-
-fn run_helper(name: &str, base: &Path) {
-    let output = Command::new(env::current_exe().unwrap())
-        .args(["--ignored", "--exact", name, "--nocapture"])
-        .env(HELPER_BASE, base)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "helper {name} failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn tree_contents(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        let mut entries: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap())
-            .collect();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            if path.is_dir() {
-                visit(root, &path, out);
-            } else {
-                out.insert(
-                    path.strip_prefix(root).unwrap().to_path_buf(),
-                    fs::read(path).unwrap(),
-                );
-            }
-        }
-    }
-
-    let mut out = BTreeMap::new();
-    visit(root, root, &mut out);
-    out
-}
-
-fn make_tree_read_only(root: &Path) {
-    fn visit(path: &Path) {
-        if path.is_dir() {
-            for entry in fs::read_dir(path).unwrap() {
-                visit(&entry.unwrap().path());
-            }
-            fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
-        } else {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
-        }
-    }
-    visit(root);
-}
-
-fn make_tree_writable(root: &Path) {
-    fn visit(path: &Path) {
-        if path.is_dir() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-            for entry in fs::read_dir(path).unwrap() {
-                visit(&entry.unwrap().path());
-            }
-        } else {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
-        }
-    }
-    visit(root);
-}
-
 #[test]
 fn read_only_universe_reads_without_changing_store() {
     let base =
         env::temp_dir().join(format!("vsdb_read_only_{}", rand::random::<u128>()));
     let missing = env::temp_dir()
         .join(format!("vsdb_read_only_missing_{}", rand::random::<u128>()));
-    run_helper("read_only_missing_dataset_helper", &missing);
+    read_only::run_helper(HELPER_BASE, "read_only_missing_dataset_helper", &missing);
     assert!(!missing.exists());
 
-    run_helper("read_only_writer_helper", &base);
-
-    let before = tree_contents(&base);
-    make_tree_read_only(&base);
-    run_helper("read_only_reader_helper", &base);
-    let after = tree_contents(&base);
-    make_tree_writable(&base);
-
-    assert_eq!(before, after);
+    read_only::run_helper(HELPER_BASE, "read_only_writer_helper", &base);
+    read_only::assert_read_only_unchanged(HELPER_BASE, "read_only_reader_helper", &base);
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -113,8 +34,8 @@ fn read_only_completed_datasets_accept_stale_initialization_sentinels() {
         "vsdb_read_only_sentinel_{}",
         rand::random::<u128>()
     ));
-    run_helper("read_only_writer_helper", &base);
-    let markers: Vec<_> = tree_contents(&base)
+    read_only::run_helper(HELPER_BASE, "read_only_writer_helper", &base);
+    let markers: Vec<_> = read_only::tree_contents(&base)
         .into_keys()
         .filter(|path| path.ends_with("__SYSTEM__/.shards_ready"))
         .collect();
@@ -122,19 +43,14 @@ fn read_only_completed_datasets_accept_stale_initialization_sentinels() {
     for marker in markers {
         fs::write(base.join(marker).with_file_name("__initializing__"), b"1").unwrap();
     }
-    let before = tree_contents(&base);
-    make_tree_read_only(&base);
-    run_helper("read_only_reader_helper", &base);
-    let after = tree_contents(&base);
-    make_tree_writable(&base);
-    assert_eq!(before, after);
+    read_only::assert_read_only_unchanged(HELPER_BASE, "read_only_reader_helper", &base);
     fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
 #[ignore]
 fn read_only_missing_dataset_helper() {
-    let Some(base) = helper_base() else {
+    let Some(base) = read_only::helper_base(HELPER_BASE) else {
         return;
     };
     assert!(vsdb_configure(VsdbOptions::read_only(&base)).is_err());
@@ -148,7 +64,7 @@ fn read_only_missing_dataset_helper() {
 #[test]
 #[ignore]
 fn read_only_writer_helper() {
-    let Some(base) = helper_base() else {
+    let Some(base) = read_only::helper_base(HELPER_BASE) else {
         return;
     };
     vsdb_configure(VsdbOptions::new(&base)).unwrap();
@@ -173,7 +89,7 @@ fn read_only_writer_helper() {
 #[test]
 #[ignore]
 fn read_only_reader_helper() {
-    let Some(base) = helper_base() else {
+    let Some(base) = read_only::helper_base(HELPER_BASE) else {
         return;
     };
     vsdb_configure(VsdbOptions::read_only(&base)).unwrap();

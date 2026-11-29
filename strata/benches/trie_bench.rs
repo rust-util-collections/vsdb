@@ -345,7 +345,7 @@ criterion_group!(
     vermap_proof_block_building,
 );
 
-#[path = "units/legacy_budget.rs"]
+#[path = "../../tools/dev/legacy_budget.rs"]
 mod legacy_budget;
 
 // Custom main (instead of `criterion_main!`): the data dir and legacy

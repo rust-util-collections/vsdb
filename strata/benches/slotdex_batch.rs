@@ -83,7 +83,7 @@ fn descending_queries(c: &mut Criterion) {
 
 criterion_group!(benches, batch_growth, descending_queries);
 
-#[path = "units/legacy_budget.rs"]
+#[path = "../../tools/dev/legacy_budget.rs"]
 mod legacy_budget;
 
 fn main() {
