@@ -320,24 +320,30 @@ fn test_serde_rejects_allocator_future_prefix() {
 
 #[test]
 fn test_serde_reserves_recovered_future_prefix() {
-    let hdr = MapxRaw::new();
-    let future = hdr.instance_id().map_id + 1;
+    // Run on a fresh thread so `hdr` starts at index 0 of an 8,192-ID window
+    // and `hdr + 1` is guaranteed to lie below `NEXT_BATCH` in our own batch.
+    std::thread::spawn(|| {
+        let hdr = MapxRaw::new();
+        let future = hdr.instance_id().map_id + 1;
 
-    let mut meta = Vec::new();
-    meta.extend_from_slice(b"VSMAPX02");
-    meta.extend_from_slice(&future.to_le_bytes());
-    meta.extend_from_slice(&0u64.to_le_bytes());
-    let payload = postcard::to_allocvec(meta.as_slice()).unwrap();
+        let mut meta = Vec::new();
+        meta.extend_from_slice(b"VSMAPX02");
+        meta.extend_from_slice(&future.to_le_bytes());
+        meta.extend_from_slice(&0u64.to_le_bytes());
+        let payload = postcard::to_allocvec(meta.as_slice()).unwrap();
 
-    let mut recovered: MapxRaw = postcard::from_bytes(&payload).unwrap();
-    recovered.insert(b"k", b"recovered");
+        let mut recovered: MapxRaw = postcard::from_bytes(&payload).unwrap();
+        recovered.insert(b"k", b"recovered");
 
-    let mut next = MapxRaw::new();
-    next.insert(b"k", b"next");
+        let mut next = MapxRaw::new();
+        next.insert(b"k", b"next");
 
-    assert_ne!(next.instance_id().map_id, future);
-    assert_eq!(&recovered.get(b"k").unwrap()[..], b"recovered");
-    assert_eq!(&next.get(b"k").unwrap()[..], b"next");
+        assert_ne!(next.instance_id().map_id, future);
+        assert_eq!(&recovered.get(b"k").unwrap()[..], b"recovered");
+        assert_eq!(&next.get(b"k").unwrap()[..], b"next");
+    })
+    .join()
+    .unwrap();
 }
 
 /// Mutate after restoring from meta — ensures the restored handle is fully live.

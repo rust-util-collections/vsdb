@@ -2113,30 +2113,31 @@ mod tests {
     /// Reserving a not-yet-issued prefix must divert the allocator
     /// around it: the reservation is matched (and consumed) at
     /// candidate-generation time, so the reserved value is never
-    /// returned to any caller. Race-tolerant: `future` is derived from
-    /// this thread's own just-issued value, so it lies inside this
-    /// thread's still-open window (other tests' allocations come from
-    /// disjoint batches) unless the window boundary happens to fall in
-    /// between — in which case the loop below simply never generates
-    /// `future` and the assertion stays vacuously true.
+    /// returned to any caller. Running on a dedicated thread guarantees
+    /// `p0` starts a fresh 8,192-ID window so `p0 + 3` always lies
+    /// inside this thread's open batch below `NEXT_BATCH`.
     #[test]
     fn reserve_recovered_prefix_diverts_allocator_around_reservation() {
-        let ns = crate::Namespace::default_ns();
-        let db = ns.engine();
-        let p0 = db.alloc_prefix().unwrap();
-        let future = p0 + 3;
+        std::thread::spawn(|| {
+            let ns = crate::Namespace::default_ns();
+            let db = ns.engine();
+            let p0 = db.alloc_prefix().unwrap();
+            let future = p0 + 3;
 
-        assert!(
-            db.reserve_recovered_prefix(future.to_le_bytes()).unwrap(),
-            "an in-range, un-issued prefix must be accepted and reserved"
-        );
-        for _ in 0..8 {
-            let p = db.alloc_prefix().unwrap();
-            assert_ne!(
-                p, future,
-                "allocator issued a prefix that was reserved as recovered"
+            assert!(
+                db.reserve_recovered_prefix(future.to_le_bytes()).unwrap(),
+                "an in-range, un-issued prefix must be accepted and reserved"
             );
-        }
+            for _ in 0..8 {
+                let p = db.alloc_prefix().unwrap();
+                assert_ne!(
+                    p, future,
+                    "allocator issued a prefix that was reserved as recovered"
+                );
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     thread_local! {
