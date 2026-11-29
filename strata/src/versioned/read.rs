@@ -127,7 +127,7 @@ where
     pub fn snapshot(&self, branch: BranchId) -> Result<Snapshot<K, V>> {
         let lease = self.tree.lease_root(|refs| {
             Ok(refs
-                .resolve_branch_raw(&self.tree.nodes, branch)?
+                .resolve_branch_raw(&self.tree.nodes, branch, self.tree.is_publishing())?
                 .dirty_root)
         })?;
         Ok(Snapshot {
@@ -224,7 +224,9 @@ impl<K, V> VerMapReader<K, V> {
     /// Captures the branch's current working root.
     pub fn snapshot(&self, id: BranchId) -> Result<Snapshot<K, V>> {
         let [lease] = self.config.lease(&self.raw, |refs| {
-            Ok([refs.resolve_branch_reader(&self.raw, id)?.dirty_root])
+            Ok([refs
+                .resolve_branch_reader(&self.raw, id, self.config.is_publishing())?
+                .dirty_root])
         })?;
         Ok(Snapshot {
             lease,

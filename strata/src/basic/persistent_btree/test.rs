@@ -2029,7 +2029,7 @@ fn branch_head_cache_policy_covers_warm_missing_decode_and_poisoned_states() {
 
     let loads = Cell::new(0usize);
     assert_eq!(
-        refs.resolve_branch_with(b1, |key| {
+        refs.resolve_branch_with(b1, false, |key| {
             assert_eq!(key, row(HEAD, b1.raw()));
             loads.set(loads.get() + 1);
             Ok(Some(initial))
@@ -2039,7 +2039,7 @@ fn branch_head_cache_policy_covers_warm_missing_decode_and_poisoned_states() {
     );
     assert_eq!(loads.get(), 1);
     assert_eq!(
-        refs.resolve_branch_with(b1, |_| {
+        refs.resolve_branch_with(b1, false, |_| {
             loads.set(loads.get() + 1);
             panic!("warm cache hit must not invoke loader");
         })
@@ -2048,32 +2048,54 @@ fn branch_head_cache_policy_covers_warm_missing_decode_and_poisoned_states() {
     );
     assert_eq!(loads.get(), 1);
 
+    // An active synchronous history publication bypasses the warm cache without
+    // overwriting or admitting entries into `refs.heads`.
+    assert_eq!(
+        refs.resolve_branch_with(b1, true, |_| {
+            loads.set(loads.get() + 1);
+            Ok(Some(updated))
+        })
+        .unwrap(),
+        updated
+    );
+    assert_eq!(loads.get(), 2);
+    assert_eq!(refs.heads.get(&b1), Some(&initial));
+
     refs.set_head(b1, None);
     nodes.insert(row(HEAD, b1.raw()), initial.bytes());
     nodes.insert(row(HEAD, corrupt_branch.raw()), [1, 2, 3]);
 
-    assert_eq!(refs.resolve_branch_raw(&nodes, b1).unwrap(), initial);
+    assert_eq!(refs.resolve_branch_raw(&nodes, b1, false).unwrap(), initial);
     nodes.insert(row(HEAD, b1.raw()), updated.bytes());
-    // Both adapters hit the warm cache until invalidated.
-    assert_eq!(refs.resolve_branch_raw(&nodes, b1).unwrap(), initial);
-    assert_eq!(refs.resolve_branch_reader(&reader, b1).unwrap(), initial);
+    // Both adapters hit the warm cache until invalidated, unless `publishing` is set.
+    assert_eq!(refs.resolve_branch_raw(&nodes, b1, false).unwrap(), initial);
+    assert_eq!(
+        refs.resolve_branch_reader(&reader, b1, false).unwrap(),
+        initial
+    );
+    assert_eq!(refs.resolve_branch_raw(&nodes, b1, true).unwrap(), updated);
+    assert_eq!(
+        refs.resolve_branch_reader(&reader, b1, true).unwrap(),
+        updated
+    );
+    assert_eq!(refs.heads.get(&b1), Some(&initial));
 
     assert!(matches!(
-        refs.resolve_branch_raw(&nodes, missing),
+        refs.resolve_branch_raw(&nodes, missing, false),
         Err(VsdbError::BranchNotFound { branch_id }) if branch_id == missing
     ));
     assert!(matches!(
-        refs.resolve_branch_reader(&reader, missing),
+        refs.resolve_branch_reader(&reader, missing, false),
         Err(VsdbError::BranchNotFound { branch_id }) if branch_id == missing
     ));
     assert!(!refs.heads.contains_key(&missing));
 
     assert!(matches!(
-        refs.resolve_branch_raw(&nodes, corrupt_branch),
+        refs.resolve_branch_raw(&nodes, corrupt_branch, false),
         Err(VsdbError::Corrupt { .. })
     ));
     assert!(matches!(
-        refs.resolve_branch_reader(&reader, corrupt_branch),
+        refs.resolve_branch_reader(&reader, corrupt_branch, false),
         Err(VsdbError::Corrupt { .. })
     ));
     assert!(!refs.heads.contains_key(&corrupt_branch));
@@ -2083,7 +2105,7 @@ fn branch_head_cache_policy_covers_warm_missing_decode_and_poisoned_states() {
     let poisoned_loads = Cell::new(0usize);
     for _ in 0..2 {
         assert_eq!(
-            refs.resolve_branch_with(b1, |_| {
+            refs.resolve_branch_with(b1, false, |_| {
                 poisoned_loads.set(poisoned_loads.get() + 1);
                 Ok(Some(updated))
             })
@@ -2093,8 +2115,11 @@ fn branch_head_cache_policy_covers_warm_missing_decode_and_poisoned_states() {
     }
     assert_eq!(poisoned_loads.get(), 2);
     assert!(refs.heads.is_empty());
-    assert_eq!(refs.resolve_branch_raw(&nodes, b1).unwrap(), updated);
-    assert_eq!(refs.resolve_branch_reader(&reader, b1).unwrap(), updated);
+    assert_eq!(refs.resolve_branch_raw(&nodes, b1, false).unwrap(), updated);
+    assert_eq!(
+        refs.resolve_branch_reader(&reader, b1, false).unwrap(),
+        updated
+    );
     assert!(refs.heads.is_empty());
 }
 

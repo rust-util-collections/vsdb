@@ -393,16 +393,16 @@ impl RefState {
     fn resolve_branch_with(
         &mut self,
         branch: BranchId,
+        publishing: bool,
         load: impl FnOnce([u8; 9]) -> Result<Option<BranchHead>>,
     ) -> Result<BranchHead> {
-        if !self.poisoned
-            && let Some(&head) = self.heads.get(&branch)
-        {
+        let cacheable = !self.poisoned && !publishing;
+        if cacheable && let Some(&head) = self.heads.get(&branch) {
             return Ok(head);
         }
         let head = load(row(HEAD, branch.raw()))?
             .ok_or(VsdbError::BranchNotFound { branch_id: branch })?;
-        if !self.poisoned {
+        if cacheable {
             self.heads.insert(branch, head);
         }
         Ok(head)
@@ -412,8 +412,9 @@ impl RefState {
         &mut self,
         nodes: &MapxRaw,
         branch: BranchId,
+        publishing: bool,
     ) -> Result<BranchHead> {
-        self.resolve_branch_with(branch, |key| {
+        self.resolve_branch_with(branch, publishing, |key| {
             nodes.try_get_with(key, BranchHead::decode)
         })
     }
@@ -422,8 +423,9 @@ impl RefState {
         &mut self,
         nodes: &MapxRawReader,
         branch: BranchId,
+        publishing: bool,
     ) -> Result<BranchHead> {
-        self.resolve_branch_with(branch, |key| {
+        self.resolve_branch_with(branch, publishing, |key| {
             nodes.try_get_with(key, BranchHead::decode)
         })
     }
@@ -1079,10 +1081,8 @@ impl PersistentBTree {
     }
 
     pub(crate) fn get_branch_head(&self, branch: BranchId) -> Result<BranchHead> {
-        self.runtime
-            .refs
-            .lock()
-            .resolve_branch_raw(&self.nodes, branch)
+        let mut refs = self.runtime.refs.lock();
+        refs.resolve_branch_raw(&self.nodes, branch, self.is_publishing())
     }
 
     /// Resolve the branch and probe its tip under the same lock as the head
@@ -1096,7 +1096,10 @@ impl PersistentBTree {
         load: impl FnOnce(CommitId) -> Result<Option<Commit>>,
     ) -> Result<Option<Commit>> {
         let mut refs = self.runtime.refs.lock();
-        let id = refs.resolve_branch_raw(&self.nodes, branch)?.head;
+        let publishing = sequence & 1 != 0 || self.is_publishing();
+        let id = refs
+            .resolve_branch_raw(&self.nodes, branch, publishing)?
+            .head;
         if let Some(commit) = refs.tip_cache.probe(id, sequence, admit) {
             return Ok(Some(commit));
         }
@@ -1121,6 +1124,11 @@ impl PersistentBTree {
     #[inline]
     pub(crate) fn history_sequence(&self) -> u64 {
         self.runtime.history_sequence.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_publishing(&self) -> bool {
+        self.history_sequence() & 1 != 0
     }
 
     #[inline]
@@ -1156,7 +1164,9 @@ impl PersistentBTree {
         let reader = self.nodes.reader();
         let root = {
             let mut refs = self.runtime.lock_healthy_refs(&reader)?;
-            let root = refs.resolve_branch_raw(&self.nodes, branch)?.dirty_root;
+            let root = refs
+                .resolve_branch_raw(&self.nodes, branch, self.is_publishing())?
+                .dirty_root;
             if root != EMPTY_ROOT {
                 assert!(refs.ready, "lookup requires initialized tree references");
                 let count =
@@ -2060,6 +2070,11 @@ pub(super) fn count_nodes_with(
 #[derive(Clone, Debug)]
 pub struct TreeReadState(Arc<TreeRuntime>);
 impl TreeReadState {
+    #[inline]
+    pub(crate) fn is_publishing(&self) -> bool {
+        self.0.history_sequence.load(Ordering::Acquire) & 1 != 0
+    }
+
     pub(crate) fn lease<const N: usize>(
         &self,
         nodes: &MapxRawReader,

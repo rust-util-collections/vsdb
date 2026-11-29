@@ -475,7 +475,9 @@ impl<K, V> VerMap<K, V> {
         let mut head = None;
         let [committed, working] = self.tree.lease_roots(|refs| {
             loop {
-                let state = refs.resolve_branch_raw(&self.tree.nodes, branch)?;
+                let publishing = self.tree.is_publishing();
+                let state =
+                    refs.resolve_branch_raw(&self.tree.nodes, branch, publishing)?;
                 if state.head == NO_COMMIT {
                     return Ok([EMPTY_ROOT, state.dirty_root]);
                 }
@@ -489,7 +491,13 @@ impl<K, V> VerMap<K, V> {
                         // rollback deleted old commits in mmdb just before
                         // updating RefState.heads.
                         refs.heads.remove(&branch);
-                        if refs.resolve_branch_raw(&self.tree.nodes, branch)?.head
+                        if refs
+                            .resolve_branch_raw(
+                                &self.tree.nodes,
+                                branch,
+                                self.tree.is_publishing(),
+                            )?
+                            .head
                             == state.head
                         {
                             return Err(VsdbError::CommitNotFound {
@@ -839,7 +847,7 @@ where
         self.ensure_writable("versioned working edit")?;
         let lease = self.tree.lease_root(|refs| {
             Ok(refs
-                .resolve_branch_raw(&self.tree.nodes, branch)?
+                .resolve_branch_raw(&self.tree.nodes, branch, self.tree.is_publishing())?
                 .dirty_root)
         })?;
         let mut session = WorkingEdit {

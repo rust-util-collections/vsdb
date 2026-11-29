@@ -6426,3 +6426,44 @@ fn branch_point_lookups_reject_corrupt_pages_blobs_and_cycles_without_caching() 
     assert!(cold.contains_key(main, &7).unwrap());
     assert_eq!(cold.get(main, &7).unwrap().unwrap().len(), 2048);
 }
+
+#[test]
+fn active_history_publication_bypasses_stale_cached_branch_heads() {
+    let mut writer = VerMap::<u32, u32>::new();
+    let main = writer.main_branch();
+    writer.insert(main, &1, &10).unwrap();
+    writer.commit(main).unwrap();
+
+    let feat = writer.create_branch("feat", main).unwrap();
+    writer.insert(feat, &2, &20).unwrap();
+    writer.commit(feat).unwrap();
+
+    writer.insert(main, &3, &30).unwrap();
+    let before_merge = writer.commit(main).unwrap();
+
+    let id = writer.save_meta().unwrap();
+    let alias = VerMap::<u32, u32>::from_meta(id).unwrap();
+    let reader = writer.reader();
+
+    // Warm `RefState.heads` for `main` prior to the synchronous merge publication.
+    assert_eq!(alias.get(main, &2).unwrap(), None);
+    assert_eq!(reader.snapshot(main).unwrap().get(&2), None);
+
+    let hook_alias = VerMap::<u32, u32>::from_meta(id).unwrap();
+    let hook_reader = reader.clone();
+    AFTER_PUBLICATION_HOOK.set(Some(Box::new(move || {
+        let tip = hook_alias.head_commit(main).unwrap().unwrap();
+        assert_ne!(tip.id(), before_merge);
+        assert_eq!(hook_alias.at(tip.id()).unwrap().get(&2), Some(20));
+        assert_eq!(hook_alias.get(main, &2).unwrap(), Some(20));
+        assert!(hook_alias.contains_key(main, &2).unwrap());
+        assert_eq!(hook_alias.snapshot(main).unwrap().get(&2), Some(20));
+        assert_eq!(hook_reader.snapshot(main).unwrap().get(&2), Some(20));
+        Ok(())
+    })));
+
+    let merged = writer.merge(feat, main).unwrap();
+    assert_eq!(alias.head_commit(main).unwrap().unwrap().id(), merged);
+    assert_eq!(alias.get(main, &2).unwrap(), Some(20));
+    assert_eq!(reader.snapshot(main).unwrap().get(&2), Some(20));
+}
