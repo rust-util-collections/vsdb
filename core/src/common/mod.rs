@@ -119,38 +119,38 @@ pub fn create_dir_all_durable(path: &Path) -> Result<()> {
     let first_existing = target
         .ancestors()
         .map(normalize_dir)
-        .find(|ancestor| fs::symlink_metadata(ancestor).is_ok());
+        .find(|ancestor| fs::metadata(ancestor).is_ok());
     fs::create_dir_all(path)?;
     #[cfg(unix)]
-    let target_dev = {
-        use std::os::unix::fs::MetadataExt;
-        fs::symlink_metadata(target)?.dev()
-    };
+    let mut target_dev = None;
     let mut passed_first_existing = false;
     for raw_ancestor in target.ancestors() {
         let ancestor = normalize_dir(raw_ancestor);
         if !passed_first_existing {
-            fs::File::open(ancestor)?.sync_all()?;
+            let dir = fs::File::open(ancestor)?;
+            #[cfg(unix)]
+            if target_dev.is_none() {
+                use std::os::unix::fs::MetadataExt;
+                target_dev = Some(dir.metadata()?.dev());
+            }
+            dir.sync_all()?;
             if Some(ancestor) == first_existing {
                 passed_first_existing = true;
             }
             continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            match fs::symlink_metadata(ancestor) {
-                Ok(meta) if meta.dev() != target_dev => break,
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
-                Err(e) => return Err(e.into()),
-            }
         }
         let dir = match fs::File::open(ancestor) {
             Ok(dir) => dir,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
             Err(e) => return Err(e.into()),
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if dir.metadata()?.dev() != target_dev.expect("target device initialized") {
+                break;
+            }
+        }
         match dir.sync_all() {
             Ok(()) => {}
             Err(e)

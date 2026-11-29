@@ -227,6 +227,7 @@ fn directory_sync_failure_prevents_metadata_publication() {
             "cleanup" => return failed_root_cleanup_retries(&root),
             "destroy" | "destroy_held" => return destroy_directory_sync(&root, false),
             "destroy_missing" => return destroy_directory_sync(&root, true),
+            "symlink_ancestor" => return,
             "metadata" => {}
             case => panic!("unknown directory sync case: {case}"),
         }
@@ -370,5 +371,80 @@ int fsync(int fd) {
         let output = cmd.output().unwrap();
         assert!(output.status.success(), "{case} failed: {output:?}");
     }
+
+    // Verify that `create_dir_all_durable` follows symlinks before checking
+    // `st_dev`: when `container_link` on another filesystem points to
+    // `real_container` and `real_container/db_sub` already exists,
+    // `vsdb_configure(&container_link.join("db_sub"))` must still fsync
+    // `real_container`.
+    {
+        use std::os::unix::{fs::MetadataExt, fs::symlink};
+
+        let real_container = fs::canonicalize(&root).unwrap().join("symlink_real");
+        fs::create_dir_all(real_container.join("db_sub")).unwrap();
+        let real_dev = fs::metadata(&real_container).unwrap().dev();
+
+        let alt_bases = [
+            PathBuf::from("/dev/shm"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target"),
+        ];
+        let alt_parent = alt_bases
+            .into_iter()
+            .find(|p| {
+                fs::metadata(p)
+                    .map(|m| m.is_dir() && m.dev() != real_dev)
+                    .unwrap_or(false)
+            })
+            .expect("expected an alternate mount with distinct st_dev");
+        let link_holder =
+            alt_parent.join(format!("vsdb_symlink_sync_{}", rand::random::<u128>()));
+        fs::create_dir_all(&link_holder).unwrap();
+        let container_link = link_holder.join("container_link");
+        symlink(&real_container, &container_link).unwrap();
+        assert_ne!(
+            fs::symlink_metadata(&container_link).unwrap().dev(),
+            real_dev,
+            "symlink must reside on a different st_dev than real_container"
+        );
+        let db_root = container_link.join("db_sub");
+
+        let arm = real_container.join("arm");
+        fs::write(&arm, b"1").unwrap();
+        let failing = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "directory_sync_failure_prevents_metadata_publication",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, &db_root)
+            .env("LD_PRELOAD", &shim)
+            .env("VSDB_DIRECTORY_SYNC_TARGET", &real_container)
+            .env("VSDB_DIRECTORY_SYNC_ARM", &arm)
+            .env("VSDB_DIRECTORY_SYNC_CASE", "symlink_ancestor")
+            .output()
+            .unwrap();
+        assert!(
+            !failing.status.success(),
+            "expected vsdb_configure(&db_root) to fail when fsync(real_container) returns EIO"
+        );
+
+        fs::remove_file(&arm).unwrap();
+        let ok = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "directory_sync_failure_prevents_metadata_publication",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, &db_root)
+            .env("LD_PRELOAD", &shim)
+            .env("VSDB_DIRECTORY_SYNC_TARGET", &real_container)
+            .env("VSDB_DIRECTORY_SYNC_ARM", &arm)
+            .env("VSDB_DIRECTORY_SYNC_CASE", "symlink_ancestor")
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "symlink_ancestor retry failed: {ok:?}");
+        fs::remove_dir_all(&link_holder).unwrap();
+    }
+
     fs::remove_dir_all(root).unwrap();
 }
