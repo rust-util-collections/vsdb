@@ -968,6 +968,38 @@ fn test_meta_restore_with_data() {
     assert_eq!(entries_p4.len(), 20);
 }
 
+#[test]
+fn from_meta_checks_namespace_identity_and_trailing_bytes() {
+    use std::fs;
+
+    let ns = crate::common::Namespace::create().unwrap();
+    let mut db = SlotDex::<u64, u64>::new_in(&ns, 16, false).unwrap();
+    db.insert(10, 100).unwrap();
+    db.insert(20, 200).unwrap();
+    let id = db.save_meta().unwrap();
+
+    let restored = SlotDex::<u64, u64>::from_meta(id).unwrap();
+    assert_eq!(restored.instance_id(), id);
+    assert_eq!(restored.total(), 2);
+    assert_eq!(restored.page(.., 10, 0, Order::Asc), vec![100, 200]);
+
+    let other = SlotDex::<u64, u64>::new_in(&ns, 16, false).unwrap();
+    let other_id = other.save_meta().unwrap();
+    fs::copy(ns.meta_path(id.map_id), ns.meta_path(other_id.map_id)).unwrap();
+    assert!(matches!(
+        SlotDex::<u64, u64>::from_meta(other_id),
+        Err(VsdbError::Decode { .. })
+    ));
+
+    let mut trailing = fs::read(ns.meta_path(id.map_id)).unwrap();
+    trailing.push(0);
+    fs::write(ns.meta_path(id.map_id), trailing).unwrap();
+    assert!(matches!(
+        SlotDex::<u64, u64>::from_meta(id),
+        Err(VsdbError::Decode { .. })
+    ));
+}
+
 // ---- Restore consistency tests (atomic single-handle model) ----
 
 #[test]

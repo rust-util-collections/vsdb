@@ -205,7 +205,7 @@ fn saving_an_empty_typed_map_propagates_prefix_io_errors() {
 #[test]
 fn from_meta_preserves_corrupt_classifications() {
     use vsdb::{
-        DagMap, DagMapRaw, DagMapRawKey, VsdbError,
+        DagMap, DagMapRaw, DagMapRawKey, Orphan, SlotDex, VsdbError,
         basic::persistent_btree::PersistentBTree,
         vecdex::{HnswConfig, VecDex, distance::L2},
     };
@@ -264,6 +264,22 @@ fn from_meta_preserves_corrupt_classifications() {
     raw_prefix(dag_r_id.map_id).remove([0]);
     assert!(matches!(
         DagMapRaw::from_meta(dag_r_id),
+        Err(VsdbError::Corrupt { .. })
+    ));
+
+    let orphan = Orphan::new(7u64);
+    let orphan_id = orphan.save_meta().unwrap();
+    raw_prefix(orphan_id.map_id).remove([]);
+    assert!(matches!(
+        Orphan::<u64>::from_meta(orphan_id),
+        Err(VsdbError::Corrupt { .. })
+    ));
+
+    let sd = SlotDex::<u64, u64>::new(16, false).unwrap();
+    let sd_id = sd.save_meta().unwrap();
+    raw_prefix(sd_id.map_id).remove([0x02]);
+    assert!(matches!(
+        SlotDex::<u64, u64>::from_meta(sd_id),
         Err(VsdbError::Corrupt { .. })
     ));
 }

@@ -238,3 +238,31 @@ fn restore_rejects_missing_value_row() {
     ));
     assert!(postcard::from_bytes::<Orphan<u64>>(&encoded).is_err());
 }
+
+#[test]
+fn from_meta_checks_namespace_identity_and_trailing_bytes() {
+    use std::fs;
+
+    let ns = Namespace::create().unwrap();
+    let named = Orphan::new_in(&ns, 77u64);
+    let named_id = named.save_meta().unwrap();
+    let restored = Orphan::<u64>::from_meta(named_id).unwrap();
+    assert_eq!(restored.get_value(), 77);
+    assert_eq!(restored.instance_id(), named_id);
+
+    let other = Orphan::new_in(&ns, 88u64);
+    let other_id = other.save_meta().unwrap();
+    fs::copy(ns.meta_path(named_id.map_id), ns.meta_path(other_id.map_id)).unwrap();
+    assert!(matches!(
+        Orphan::<u64>::from_meta(other_id),
+        Err(crate::VsdbError::Decode { .. })
+    ));
+
+    let mut trailing = fs::read(ns.meta_path(named_id.map_id)).unwrap();
+    trailing.push(0);
+    fs::write(ns.meta_path(named_id.map_id), trailing).unwrap();
+    assert!(matches!(
+        Orphan::<u64>::from_meta(named_id),
+        Err(crate::VsdbError::Decode { .. })
+    ));
+}

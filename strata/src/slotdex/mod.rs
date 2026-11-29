@@ -548,11 +548,11 @@ where
     /// restoring a fresh handle gives it the latest writer generation.
     pub fn from_meta(instance_id: impl Into<InstanceId>) -> Result<Self> {
         let id = instance_id.into();
-        let id = InstanceId::new(id.map_id, id.ns.unwrap_or_default());
-        let bytes: Vec<u8> = crate::common::load_instance_meta(id)?;
-        let frame =
-            crate::common::parse_prefix_handle_checked::<Self>(&bytes, Some(id))?;
-        Self::open_frame(frame)
+        crate::common::load_instance_meta_checked(
+            id,
+            Self::open_frame,
+            Self::instance_id,
+        )
     }
 
     // =====================================================================

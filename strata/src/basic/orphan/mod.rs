@@ -56,20 +56,27 @@ impl<T> Serialize for Orphan<T> {
     }
 }
 
+impl<T> Orphan<T> {
+    fn open_frame(frame: crate::common::PrefixFrame<'_>) -> Result<Self> {
+        let inner: MapxOrdRawKey<T> = crate::common::basic_inner(frame)?;
+        if !SingleMap::raw(&inner).try_contains_key([])? {
+            return Err(crate::VsdbError::Corrupt {
+                detail: "missing orphan value".into(),
+            });
+        }
+        Ok(Self { inner })
+    }
+}
+
 impl<'de, T> Deserialize<'de> for Orphan<T> {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        crate::common::deserialize_prefix_handle::<Self, _, _>(deserializer, |frame| {
-            let inner: MapxOrdRawKey<T> = crate::common::basic_inner(frame)?;
-            if !SingleMap::raw(&inner).try_contains_key([])? {
-                return Err(crate::VsdbError::Corrupt {
-                    detail: "missing orphan value".into(),
-                });
-            }
-            Ok(Self { inner })
-        })
+        crate::common::deserialize_prefix_handle::<Self, _, _>(
+            deserializer,
+            Self::open_frame,
+        )
     }
 }
 
@@ -215,17 +222,11 @@ where
     /// independently owned immutable handle.
     pub fn from_meta(instance_id: impl Into<InstanceId>) -> Result<Self> {
         let id = instance_id.into();
-        let id = InstanceId::new(id.map_id, id.ns.unwrap_or_default());
-        let bytes: Vec<u8> = crate::common::load_instance_meta(id)?;
-        let frame =
-            crate::common::parse_prefix_handle_checked::<Self>(&bytes, Some(id))?;
-        let inner: MapxOrdRawKey<T> = crate::common::basic_inner(frame)?;
-        if !SingleMap::raw(&inner).try_contains_key([])? {
-            return Err(crate::VsdbError::Corrupt {
-                detail: "missing orphan value".into(),
-            });
-        }
-        Ok(Self { inner })
+        crate::common::load_instance_meta_checked(
+            id,
+            Self::open_frame,
+            Self::instance_id,
+        )
     }
 }
 
