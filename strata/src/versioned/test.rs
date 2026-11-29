@@ -6307,4 +6307,36 @@ fn merkle_root_returns_an_error_for_an_unreadable_changed_page() {
     ));
     vp.map_mut().tree.nodes.insert(page, &saved);
     assert_ne!(vp.merkle_root(main).unwrap(), before);
+
+    // Corrupting or removing a page on the leftmost spine must also return a
+    // typed error instead of panicking inside `estimate_entries`.
+    vp.map_mut().insert(main, &0, &9).unwrap();
+    let mut left_id = vp.map().get_branch(main).unwrap().dirty_root;
+    while let Node::Internal { children, .. } = vp.map().tree.node(left_id) {
+        left_id = *children.first().unwrap();
+    }
+    let left_page = object_key(left_id);
+    let saved_left = vp.map().tree.nodes.get(left_page).unwrap();
+    vp.map_mut().tree.nodes.remove(left_page);
+    assert!(matches!(
+        vp.merkle_root(main),
+        Err(VsdbError::Corrupt { .. })
+    ));
+
+    // A damaged empty leaf `[0x18, 0]` on a cold or full rebuild must return
+    // `Corrupt` rather than silently omitting keys and forging an absence proof.
+    vp.map_mut().tree.nodes.insert(left_page, [0x18, 0]);
+    let bad_commit = vp.map_mut().commit(main).unwrap();
+    let mut cold = VerMapWithProof::<u32, u32, MptCalc>::from_map(
+        VerMap::from_meta(vp.map().save_meta().unwrap()).unwrap(),
+    );
+    assert!(matches!(
+        cold.prove_at_commit(bad_commit, &0),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        cold.merkle_root(main),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    vp.map_mut().tree.nodes.insert(left_page, &saved_left);
 }

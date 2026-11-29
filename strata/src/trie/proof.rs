@@ -328,21 +328,38 @@ where
             self.committed_trie =
                 self.sync_or_rebuild(&self.committed_trie, &from, root)?;
         } else {
-            self.committed_trie = T::from_entries(self.map.tree.iter(root.root))?;
+            self.committed_trie = self.rebuild_from_root(root)?;
         }
         self.sync_commit = Some(commit);
         Ok(())
     }
+    fn rebuild_from_root(&self, root: &RootLease) -> Result<T> {
+        let mut iter = self.map.entries_leased_root(root)?;
+        let mut trie = T::default();
+        let mut chunk = Vec::with_capacity(DIFF_STREAM_CHUNK.min(256));
+        loop {
+            chunk.clear();
+            while chunk.len() < DIFF_STREAM_CHUNK
+                && let Some(entry) = iter.try_next()?
+            {
+                chunk.push(entry);
+            }
+            if chunk.is_empty() {
+                return Ok(trie);
+            }
+            Self::apply_diff(&mut trie, &chunk)?;
+        }
+    }
     fn sync_or_rebuild(&self, base: &T, from: &RootLease, to: &RootLease) -> Result<T> {
         if to.root == EMPTY_ROOT {
             #[cfg(test)]
-            let _ = self.map.iter_leased_root(to);
+            let _ = self.map.entries_leased_root(to)?;
             return Ok(T::default());
         }
         if from.root == EMPTY_ROOT {
-            return T::from_entries(self.map.iter_leased_root(to));
+            return self.rebuild_from_root(to);
         }
-        let rebuild_threshold = (self.map.tree.estimate_entries(to.root) / 2).max(512);
+        let rebuild_threshold = (self.map.tree.estimate_entries(to.root)? / 2).max(512);
         let mut iter = self.map.diff_roots_iter(from, to)?;
         let mut candidate = base.clone();
         let mut total_diffs = 0usize;
@@ -360,7 +377,7 @@ where
             total_diffs += chunk.len();
             if total_diffs > rebuild_threshold {
                 drop(iter);
-                return T::from_entries(self.map.tree.iter(to.root));
+                return self.rebuild_from_root(to);
             }
             Self::apply_diff(&mut candidate, &chunk)?;
         }

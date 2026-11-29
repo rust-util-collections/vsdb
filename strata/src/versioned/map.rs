@@ -457,13 +457,13 @@ impl<K, V> VerMap<K, V> {
         self.tree.try_diff_iter(from.root, to.root)
     }
 
-    pub(crate) fn iter_leased_root(
+    pub(crate) fn entries_leased_root(
         &self,
         root: &RootLease,
-    ) -> crate::basic::persistent_btree::BTreeIter<'_> {
+    ) -> Result<crate::basic::persistent_btree::BTreeDiffIter<'_>> {
         #[cfg(test)]
         super::test::before_read_traversal();
-        self.tree.iter(root.root)
+        self.tree.try_diff_iter(EMPTY_ROOT, root.root)
     }
 
     pub(crate) fn commit_root(&self, id: CommitId) -> Result<Arc<RootLease>> {
