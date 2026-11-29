@@ -856,10 +856,11 @@ impl DagMapRaw {
         }
 
         let mut seen: HashSet<_> = line.iter().map(Self::id).collect();
+        let head_live = line[0].meta()?.state.live();
         let mut stack = vec![Frame {
             node: None,
             links: line[0].try_links()?.into_iter(),
-            live: true,
+            live: head_live,
             marked: false,
         }];
         while let Some(frame) = stack.last_mut() {
@@ -952,7 +953,8 @@ impl DagMapRaw {
         let (mut line, mut root) = self.mainline()?;
         if !line.is_empty() {
             let head_live = line[0].meta()?.state.live();
-            if head_live {
+            let needs_fold = head_live || Self::any_live(&line)?;
+            if needs_fold {
                 match Self::inspect_below_head(&line, root.id())? {
                     // Finish the interrupted line from its own head.
                     BelowHead::Marked(head) | BelowHead::Interrupted(head) => {
@@ -960,6 +962,8 @@ impl DagMapRaw {
                     }
                     BelowHead::Clean => {}
                 }
+            }
+            if head_live {
                 let (head, ancestors) = line.split_first_mut().unwrap();
                 let head_links = head.try_links()?;
                 let protected: HashSet<_> = std::iter::once(head.id())
@@ -977,7 +981,7 @@ impl DagMapRaw {
                     }
                 }
                 Self::fold_and_mark(&mut line, &mut root)?;
-            } else if Self::any_live(&line)? {
+            } else if needs_fold {
                 // An earlier release marked only part of this line, so no
                 // row has been wiped yet. Fold it again to keep edits and
                 // children added to its unmarked nodes since then.

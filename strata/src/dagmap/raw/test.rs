@@ -1058,6 +1058,35 @@ fn partial_markers_left_by_earlier_releases_keep_later_ancestor_edits() {
         assert_eq!(late.get("k0").as_deref(), Some(b"v0".as_slice()));
         assert!(mid.is_dead());
     }
+
+    // Entering at an intermediate marked node on a 3-node line (`n1` unmarked,
+    // `n2` and `n3` marked) must finish from `n3` rather than clobbering `n3`
+    // with stale `n1`/`n2` rows and wiping `n3`'s local data.
+    let mut root = DagMapRaw::new(None);
+    let mut n1 = DagMapRaw::new(Some(&mut root));
+    n1.insert("k", "stale");
+    n1.insert("gone", "zombie");
+    let mut n2 = DagMapRaw::new(Some(&mut n1));
+    let mut n3 = DagMapRaw::new(Some(&mut n2));
+    n3.insert("k", "fresh");
+    n3.remove("gone");
+    let mut survivor = DagMapRaw::new(Some(&mut n3));
+    survivor.insert("survivor", "ok");
+    {
+        let (mut line, mut genesis) = n3.open(n3.id()).unwrap().mainline().unwrap();
+        DagMapRaw::fold(&line, &mut genesis).unwrap();
+        line[0].reparent(&mut genesis).unwrap();
+        DagMapRaw::mark(&mut line[..2], root.id()).unwrap();
+    }
+    n1.insert("late_n1", "kept");
+    let merged = n2.open(n2.id()).unwrap().prune().unwrap();
+    assert_eq!(merged.id(), root.id());
+    assert_eq!(merged.get("k").as_deref(), Some(b"fresh".as_slice()));
+    assert_eq!(merged.get("gone"), None);
+    assert_eq!(merged.get("late_n1").as_deref(), Some(b"kept".as_slice()));
+    assert_eq!(survivor.get("k").as_deref(), Some(b"fresh".as_slice()));
+    assert_eq!(survivor.get("survivor").as_deref(), Some(b"ok".as_slice()));
+    assert!(n1.is_dead() && n2.is_dead() && n3.is_dead());
 }
 
 #[test]
