@@ -3021,7 +3021,7 @@ fn all_six_live_search_variants_match_captured_view_and_isolate_later_writes() {
         m: 8,
         m_max0: 16,
         ef_construction: 64,
-        ef_search: 32,
+        ef_search: 128,
     })
     .unwrap();
     let items: Vec<(u32, Vec<f32>)> = (0..128u32)
@@ -3029,9 +3029,11 @@ fn all_six_live_search_variants_match_captured_view_and_isolate_later_writes() {
         .collect();
     idx.insert_batch(&items).unwrap();
 
-    let query = [40.0f32, 0.0, 7.0, 1.0];
+    // Fractional coordinates avoid zero-distance ties with integer fixtures
+    // before `exact_key` is inserted at `query`.
+    let query = [40.5f32, 0.25, 6.75, 1.0];
     let k = 6;
-    let ef = 48;
+    let ef = 128;
     let typed_pred = |key: &u32| key % 3 == 0;
     let allowed_raw: std::collections::HashSet<Vec<u8>> = (0..128u32)
         .filter(|key| key % 3 == 0)
