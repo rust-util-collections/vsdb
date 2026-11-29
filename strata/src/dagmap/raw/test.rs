@@ -1153,6 +1153,21 @@ fn partial_markers_and_intermediate_destroy_preserve_merged_state_and_retry() {
     assert_eq!(recovered2.id(), root2.id());
     assert_merged_view(&recovered2);
     assert_merged_view(&survivor2);
+
+    // Case 3: `mid.destroy()` interrupted right after setting `State::Destroying`
+    // (before `finish_destroy` wipes `mid`'s edge to `head`) must still allow a
+    // `Clearing` `head` to recover `genesis` via `prune()`.
+    let (root3, mut mid3, mut head3) = build_prune_fixture();
+    let survivor3 = DagMapRaw::new(Some(&mut head3));
+    prepare_marked_clear(&mut head3);
+    let mut mid3_meta = mid3.meta().unwrap();
+    mid3_meta.state = State::Destroying(mid3_meta.state.owner());
+    mid3.set_meta(mid3_meta).unwrap();
+    let recovered3 = head3.open(head3.id()).unwrap().prune().unwrap();
+    assert_eq!(recovered3.id(), root3.id());
+    assert_merged_view(&recovered3);
+    assert_merged_view(&survivor3);
+    assert!(head3.is_dead());
 }
 
 #[test]

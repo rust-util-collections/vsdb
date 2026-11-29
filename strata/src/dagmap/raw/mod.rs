@@ -589,8 +589,21 @@ impl DagMapRaw {
                 _ => return Err(corrupt("mainline does not reach a live root")),
             };
             let p = node.open(owner.map)?;
+            let parent_state = p.meta()?.state;
+            if let (
+                State::Clearing { genesis, .. },
+                State::Destroyed | State::Destroying(_),
+            ) = (state, parent_state)
+            {
+                let root = node.open(genesis)?;
+                if root.meta()?.state != State::Root {
+                    return Err(corrupt("invalid clearing target"));
+                }
+                line.push(node);
+                return Ok((line, root));
+            }
             if p.try_edge_target(owner.edge)? != Some(node.id()) {
-                match (state, p.meta()?.state) {
+                match (state, parent_state) {
                     (State::Clearing { genesis, .. }, State::Root)
                         if genesis == p.id() => {}
                     (State::Clearing { .. }, State::Child(_)) => {}
@@ -598,17 +611,6 @@ impl DagMapRaw {
                         State::Clearing { genesis, .. },
                         State::Clearing { genesis: other, .. },
                     ) if genesis == other => {}
-                    (
-                        State::Clearing { genesis, .. },
-                        State::Destroyed | State::Destroying(_),
-                    ) => {
-                        let root = node.open(genesis)?;
-                        if root.meta()?.state != State::Root {
-                            return Err(corrupt("invalid clearing target"));
-                        }
-                        line.push(node);
-                        return Ok((line, root));
-                    }
                     _ => return Err(corrupt("mainline owner mismatch")),
                 }
             }
