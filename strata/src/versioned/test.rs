@@ -4946,12 +4946,55 @@ type PublicationHook = Box<dyn FnOnce() -> crate::Result<()>>;
 thread_local! {
     static PUBLICATION_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
     static AFTER_PUBLICATION_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
+    static RECLAIM_PAGE_SWEEP_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
 }
 pub(crate) fn before_tree_publication() -> crate::Result<()> {
     PUBLICATION_HOOK.take().map_or(Ok(()), |hook| hook())
 }
 pub(crate) fn after_tree_publication() -> crate::Result<()> {
     AFTER_PUBLICATION_HOOK.take().map_or(Ok(()), |hook| hook())
+}
+pub(crate) fn after_reclaim_page_sweep() -> crate::Result<()> {
+    RECLAIM_PAGE_SWEEP_HOOK.take().map_or(Ok(()), |hook| hook())
+}
+
+#[test]
+fn interrupted_page_sweep_does_not_keep_a_commit_row() {
+    let mut map = VerMap::<u32, u32>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &10).unwrap();
+    let live = map.commit(main).unwrap();
+    let side = map.create_branch("side", main).unwrap();
+    map.insert(side, &2, &20).unwrap();
+    let orphan = map.commit(side).unwrap();
+    let live_root = map.get_commit(live).unwrap().root;
+    let orphan_root = map.get_commit(orphan).unwrap().root;
+    assert_ne!(orphan_root, live_root);
+    // A branch head removed without its commit row is the recovery input:
+    // the commit is still readable, and no live branch names its root.
+    map.tree.nodes.remove(row(HEAD, side.raw()));
+    map.tree.nodes.try_sync_wal().unwrap();
+    assert_eq!(map.at(orphan).unwrap().get(&2), Some(20));
+
+    RECLAIM_PAGE_SWEEP_HOOK.set(Some(Box::new(|| {
+        Err(VsdbError::Io(std::io::Error::other(
+            "injected page sweep failure",
+        )))
+    })));
+    assert!(matches!(map.verify_and_gc(), Err(VsdbError::Io(_))));
+    assert!(map.get_commit(orphan).is_none());
+    assert!(matches!(
+        map.at(orphan),
+        Err(VsdbError::CommitNotFound { .. })
+    ));
+    assert_eq!(map.get(main, &1).unwrap(), Some(10));
+    assert_eq!(map.at(live).unwrap().get(&1), Some(10));
+
+    let stats = map.verify_and_gc().unwrap();
+    assert_eq!(stats.removed_commits, 0);
+    assert!(map.get_commit(orphan).is_none());
+    assert_eq!(map.get(main, &1).unwrap(), Some(10));
+    assert_eq!(map.at(live).unwrap().get(&1), Some(10));
 }
 
 #[test]

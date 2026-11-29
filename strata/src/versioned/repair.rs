@@ -211,6 +211,10 @@ impl<K, V> VerMap<K, V> {
         } else {
             None
         };
+        // Unreachable commit rows are removed before their pages. A crash or
+        // a failed sweep can only leak those pages. Leaving the row in place
+        // would make `get_commit` succeed while `at` reports the tree gone.
+        let mut pending_edits = Some((hdr, edits));
         let live_objects = match cached {
             Some(n) => n,
             None => {
@@ -221,12 +225,24 @@ impl<K, V> VerMap<K, V> {
                 }
                 if !self.namespace().is_read_only() {
                     self.tree.nodes.try_sync_wal()?;
+                    if let Some((hdr, edits)) = pending_edits.take() {
+                        if edits.rows.is_empty() {
+                            pending_edits = Some((hdr, edits));
+                        } else {
+                            self.publish(hdr, edits, true)?;
+                        }
+                    }
                 }
                 self.tree.finish_ref_counts(refs, &[])?;
+                #[cfg(test)]
+                super::test::after_reclaim_page_sweep()?;
                 n
             }
         };
-        if !self.namespace().is_read_only() && !edits.rows.is_empty() {
+        if let Some((hdr, edits)) = pending_edits
+            && !self.namespace().is_read_only()
+            && !edits.rows.is_empty()
+        {
             self.publish(hdr, edits, true)?;
         }
         Ok(GcStats {
