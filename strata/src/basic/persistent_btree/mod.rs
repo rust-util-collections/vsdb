@@ -2010,24 +2010,11 @@ impl PersistentBTree {
             self.pending.is_empty(),
             "PersistentBTree cloned with a non-empty write buffer"
         );
-        let nodes = self.nodes.clone_in(ns)?;
-        let refs = self.runtime.refs.lock();
-        let mut counts = refs.counts.clone();
-        // Reader leases belong to the original pool. Any resulting zero-ref
-        // root remains unowned, as with standalone mutation results; VerMap's
-        // clone recounts from its copied persistent graph before returning.
-        for (&root, &pins) in &refs.pins {
-            let count = counts.get_mut(&root).expect("untracked pin");
-            *count = count
-                .checked_sub(pins)
-                .expect("pin count exceeds references");
-        }
-        let runtime = tree_runtime(
-            nodes.instance_id(),
-            self.runtime.next_id.load(Ordering::Acquire),
-            nodes.namespace().mem_budget_bytes(),
-            RefState {
-                counts,
+        let mut nodes = self.nodes.clone_in(ns)?;
+        let state = {
+            let refs = self.runtime.refs.lock();
+            let mut state = RefState {
+                counts: refs.counts.clone(),
                 edges: refs.edges.clone(),
                 zombies: HashSet::new(),
                 ready: refs.ready,
@@ -2038,7 +2025,49 @@ impl PersistentBTree {
                 heads: HashMap::new(),
                 tip_cache: TipCache::default(),
                 deferred: None,
-            },
+            };
+            // Reader leases belong to the original pool; cascade any pin-only
+            // roots so their unshared children also drop out of `state.counts`.
+            for (&root, &pins) in &refs.pins {
+                for _ in 0..pins {
+                    state.release(root);
+                }
+            }
+            state
+        };
+        if self.stage.is_none()
+            && state.ready
+            && !state.poisoned
+            && !nodes.namespace().is_read_only()
+        {
+            let sweep = (|| -> Result<Vec<Vec<u8>>> {
+                let mut dead_keys = Vec::new();
+                let mut cursor = nodes.try_range(..)?;
+                while let Some((k, _)) = cursor.try_step_next()? {
+                    if let Some(id) = object_id(k)
+                        && !state.counts.contains_key(&id)
+                    {
+                        dead_keys.push(k.to_vec());
+                    }
+                }
+                Ok(dead_keys)
+            })();
+            match sweep {
+                Ok(dead_keys) if !dead_keys.is_empty() => {
+                    nodes.lazy_delete_batch(dead_keys);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = nodes.batch_wiped().commit();
+                    return Err(err);
+                }
+            }
+        }
+        let runtime = tree_runtime(
+            nodes.instance_id(),
+            self.runtime.next_id.load(Ordering::Acquire),
+            nodes.namespace().mem_budget_bytes(),
+            state,
         );
         Ok(Self {
             nodes,

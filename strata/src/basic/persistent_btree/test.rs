@@ -2215,3 +2215,48 @@ fn count_nodes_with_reports_missing_nodes_and_overflow() {
     .unwrap_err();
     assert!(matches!(err, VsdbError::Corrupt { .. }));
 }
+
+#[test]
+fn clone_registers_released_objects_for_compaction_and_keeps_unacquired_roots() {
+    let ns = crate::Namespace::create_with(crate::NamespaceOpts {
+        shards: 1,
+        mem_budget_mb: Some(8),
+        ..Default::default()
+    })
+    .unwrap();
+    let ns_id = ns.id();
+
+    let mut tree = PersistentBTree::new_in(&ns);
+    let r1 = tree.insert(EMPTY_ROOT, b"dead", &vec![0xaa; 2048]);
+    let blob1 = Node::decode_children(&tree.nodes.get(object_key(r1)).unwrap())[0];
+    tree.acquire_node(r1);
+
+    let r2 = tree.insert(EMPTY_ROOT, b"live", &vec![0xbb; 2048]);
+    tree.acquire_node(r2);
+    tree.release_node(r1);
+
+    let r_unacq = tree.insert(EMPTY_ROOT, b"unacq", &vec![0xcc; 2048]);
+
+    let mut cloned = tree.clone();
+    let cloned_id = cloned.save_meta().unwrap();
+    for round in 0..6u32 {
+        let scratch = cloned.insert(EMPTY_ROOT, &round.to_be_bytes(), b"pad");
+        cloned.acquire_node(scratch);
+        cloned.release_node(scratch);
+        ns.flush();
+    }
+
+    drop(tree);
+    drop(cloned);
+    drop(ns);
+    crate::Namespace::close_by_id(ns_id).unwrap();
+
+    let reopened = PersistentBTree::from_meta(cloned_id).unwrap();
+    assert!(reopened.nodes.get(object_key(r1)).is_none());
+    assert!(reopened.nodes.get(object_key(blob1)).is_none());
+    assert_eq!(reopened.get(r2, b"live"), Some(vec![0xbb; 2048]));
+    assert_eq!(reopened.get(r_unacq, b"unacq"), Some(vec![0xcc; 2048]));
+    drop(reopened);
+    crate::Namespace::close_by_id(ns_id).unwrap();
+    crate::Namespace::destroy(ns_id).unwrap();
+}
