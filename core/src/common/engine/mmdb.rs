@@ -735,9 +735,18 @@ fn ceiling_file_path() -> PathBuf {
     vsdb_get_base_dir().join(PREFIX_CEILING_REL_PATH)
 }
 
-/// Check already-published shard anchors in an interrupted initialization.
+/// Check shard layout and already-published shard anchors in an interrupted initialization.
 pub(crate) fn validate_pending_shards(root: &Path, shards: usize) -> Result<()> {
-    geometry::check_shards(&root.join("mmdb"), shards, false)
+    let mmdb_dir = root.join("mmdb");
+    let scan = scan_shard_layout(&mmdb_dir, shards)?;
+    validate_shard_layout(
+        &mmdb_dir,
+        shards,
+        false,
+        &root.join(INIT_SENTINEL_REL_PATH),
+        &scan,
+    )?;
+    geometry::check_shards(&mmdb_dir, shards, false)
 }
 
 /// Strictly validates a completed dataset without opening or mutating it.

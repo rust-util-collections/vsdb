@@ -289,6 +289,22 @@ fn acknowledged_native_fence_survives_kill_and_wrong_last_shard_leaves_source_in
     fs::remove_file(system.join(".shards_ready")).unwrap();
     fs::remove_file(system.join("format_version")).unwrap();
     assert_rejected_unchanged(&root);
+
+    // Restoring `shard_15` to "not yet created" leaves a valid pending layout;
+    // unexpected extra shard entries (`shard_16`) or non-directory `shard_00`
+    // must still be rejected as Corrupt before any marker is backfilled.
+    fs::remove_dir_all(&last).unwrap();
+    let extra_shard = root.join("mmdb/shard_16");
+    fs::create_dir_all(&extra_shard).unwrap();
+    fs::write(extra_shard.join("marker"), b"x").unwrap();
+    assert_rejected_unchanged(&root);
+    fs::remove_dir_all(&extra_shard).unwrap();
+
+    let shard0 = root.join("mmdb/shard_00");
+    fs::remove_dir_all(&shard0).unwrap();
+    fs::write(&shard0, b"not-a-shard-dir").unwrap();
+    assert_rejected_unchanged(&root);
+
     fs::remove_dir_all(root).unwrap();
 }
 
