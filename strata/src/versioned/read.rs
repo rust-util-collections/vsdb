@@ -148,9 +148,13 @@ where
         Q: ?Sized,
     {
         self.tree.with_pinned_branch(branch, |root| {
-            K::with_ordered_lookup(key, |bytes| self.tree.get_committed(root, bytes))
-                .flatten()
-                .map(|v| V::decode_value(&v).unwrap())
+            K::with_ordered_lookup(key, |bytes| {
+                self.tree.try_get_committed_with(root, bytes, |raw| {
+                    Ok(V::decode_value(raw).unwrap())
+                })
+            })
+            .transpose()
+            .map(Option::flatten)
         })
     }
 
@@ -161,10 +165,13 @@ where
         Q: ?Sized,
     {
         self.tree.with_pinned_branch(branch, |root| {
-            K::with_ordered_lookup(key, |bytes| {
-                self.tree.contains_committed(root, bytes)
+            Ok(K::with_ordered_lookup(key, |bytes| {
+                self.tree
+                    .try_get_committed_with(root, bytes, |_| Ok(()))
+                    .map(|v| v.is_some())
             })
-            .unwrap_or(false)
+            .transpose()?
+            .unwrap_or(false))
         })
     }
 

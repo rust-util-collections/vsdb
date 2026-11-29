@@ -1844,7 +1844,8 @@ mod diff_merge {
         // Cold point lookup populates InternalPageCache; subsequent lookups hit in RAM.
         PAGE_CACHE_HITS.with(|c| c.set(0));
         assert_eq!(
-            tree.get_committed(root, &42u32.to_be_bytes()),
+            tree.try_get_committed_with(root, &42u32.to_be_bytes(), |v| Ok(v.to_vec()))
+                .unwrap(),
             Some(42u32.to_be_bytes().to_vec())
         );
         let first_hits = PAGE_CACHE_HITS.with(|c| c.get());
@@ -1852,13 +1853,43 @@ mod diff_merge {
 
         PAGE_CACHE_HITS.with(|c| c.set(0));
         assert_eq!(
-            tree.get_committed(root, &43u32.to_be_bytes()),
+            tree.try_get_committed_with(root, &43u32.to_be_bytes(), |v| Ok(v.to_vec()))
+                .unwrap(),
             Some(43u32.to_be_bytes().to_vec())
         );
         let second_hits = PAGE_CACHE_HITS.with(|c| c.get());
         let h = tree.height(root).unwrap();
         assert!(h >= 2);
         assert_eq!(second_hits, u64::from(h));
+
+        // Invalid or cyclic internal pages are rejected before entering the cache
+        // and evicted if an unvalidated entry was already present.
+        let bad_id = 1u64 << 40;
+        let mut cyclic = vec![0x19, 0];
+        cyclic.extend_from_slice(&bad_id.to_le_bytes());
+        tree.nodes.insert(object_key(bad_id), &cyclic);
+        assert!(matches!(
+            tree.try_get_committed_with(
+                bad_id,
+                &42u32.to_be_bytes(),
+                |v| Ok(v.to_vec())
+            ),
+            Err(VsdbError::Corrupt { .. })
+        ));
+        assert!(tree.runtime.page_cache.get(bad_id).is_none());
+        tree.runtime
+            .page_cache
+            .insert(bad_id, cyclic.clone().into());
+        assert!(matches!(
+            tree.try_get_committed_with(
+                bad_id,
+                &42u32.to_be_bytes(),
+                |v| Ok(v.to_vec())
+            ),
+            Err(VsdbError::Corrupt { .. })
+        ));
+        assert!(tree.runtime.page_cache.get(bad_id).is_none());
+        tree.nodes.remove(object_key(bad_id));
 
         // Releasing the last owner of `root` evicts its dead internal pages from cache.
         assert!(tree.runtime.page_cache.used_bytes() > 0);

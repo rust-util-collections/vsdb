@@ -5907,6 +5907,8 @@ fn verify_and_gc_propagates_sst_corruption_without_panicking() {
     fs::write(&files[0], contents).unwrap();
 
     for result in [
+        map.get(main, &2_500).map(|_| ()),
+        map.contains_key(main, &2_500).map(|_| ()),
         map.remove(main, &2_500),
         map.verify_and_gc().map(|_| ()),
         VerMap::<u64, Vec<u8>>::from_meta_verified(id).map(|_| ()),
@@ -6339,4 +6341,88 @@ fn merkle_root_returns_an_error_for_an_unreadable_changed_page() {
         Err(VsdbError::Corrupt { .. })
     ));
     vp.map_mut().tree.nodes.insert(left_page, &saved_left);
+}
+
+#[test]
+fn branch_point_lookups_reject_corrupt_pages_blobs_and_cycles_without_caching() {
+    use crate::basic::persistent_btree::{BLOB, CLASS_MASK, Node, object_key};
+
+    let mut map = VerMap::<u32, Vec<u8>>::new();
+    let main = map.main_branch();
+    for k in 0..400u32 {
+        let v = if k == 7 {
+            vec![0xab; 2048]
+        } else {
+            vec![k as u8; 16]
+        };
+        map.insert(main, &k, &v).unwrap();
+    }
+    let root = map.get_branch(main).unwrap().dirty_root;
+    assert_eq!(root & CLASS_MASK, 0);
+
+    // Locate the leaf and external blob backing key 7.
+    let target_key = 7u32.to_be_bytes();
+    let mut leaf_id = root;
+    while let Node::Internal { keys, children } = map.tree.node(leaf_id) {
+        let idx = keys.partition_point(|sep| sep.as_slice() <= target_key.as_slice());
+        leaf_id = children[idx];
+    }
+    let blob_id =
+        Node::decode_children(&map.tree.nodes.get(object_key(leaf_id)).unwrap())
+            .into_iter()
+            .find(|&id| id & CLASS_MASK == BLOB)
+            .expect("2 KiB value must allocate an external blob");
+
+    // 1. Missing external blob returns Corrupt on both `get` and `contains_key`.
+    let blob_key = object_key(blob_id);
+    let saved_blob = map.tree.nodes.get(blob_key).unwrap();
+    map.tree.nodes.remove(blob_key);
+    assert!(matches!(map.get(main, &7), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        map.contains_key(main, &7),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    map.tree.nodes.insert(blob_key, &saved_blob);
+    assert_eq!(map.get(main, &7).unwrap().unwrap().len(), 2048);
+    assert!(map.contains_key(main, &7).unwrap());
+
+    // 2. Truncated/out-of-bounds slot offset or missing leaf returns Corrupt.
+    let leaf_key = object_key(leaf_id);
+    let saved_leaf = map.tree.nodes.get(leaf_key).unwrap();
+    let mut bad_offset = vec![0x18, 1];
+    bad_offset.extend_from_slice(&9999u32.to_le_bytes());
+    bad_offset.extend_from_slice(&9999u64.to_le_bytes());
+    map.tree.nodes.insert(leaf_key, &bad_offset);
+    assert!(matches!(map.get(main, &7), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        map.contains_key(main, &7),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    map.tree.nodes.remove(leaf_key);
+    assert!(matches!(map.get(main, &7), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        map.contains_key(main, &7),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    map.tree.nodes.insert(leaf_key, &saved_leaf);
+
+    // 3. On a cold cache (`clone()`), a cyclic internal root `[0x19, 0x00, <root_le>]`
+    //    fails immediately with Corrupt and never enters `InternalPageCache`, so
+    //    restoring the underlying row recovers lookups immediately.
+    let cold = map.clone();
+    let cold_root = cold.get_branch(main).unwrap().dirty_root;
+    let root_key = object_key(cold_root);
+    let saved_root = cold.tree.nodes.get(root_key).unwrap();
+    let mut cyclic = vec![0x19, 0];
+    cyclic.extend_from_slice(&cold_root.to_le_bytes());
+    let mut cold = cold;
+    cold.tree.nodes.insert(root_key, &cyclic);
+    assert!(matches!(cold.get(main, &7), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        cold.contains_key(main, &7),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    cold.tree.nodes.insert(root_key, &saved_root);
+    assert!(cold.contains_key(main, &7).unwrap());
+    assert_eq!(cold.get(main, &7).unwrap().unwrap().len(), 2048);
 }

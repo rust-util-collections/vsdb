@@ -513,67 +513,7 @@ impl RootLease {
         key: &[u8],
         decode: impl Fn(&[u8]) -> Result<T>,
     ) -> Result<Option<T>> {
-        use nodes::LeafValueRef;
-
-        enum Found<T> {
-            Object(NodeId),
-            Value(Option<T>),
-        }
-
-        let mut id = self.root;
-        if id == EMPTY_ROOT {
-            return Ok(None);
-        }
-        if id & CLASS_MASK == BLOB {
-            return Err(VsdbError::Corrupt {
-                detail: format!("tree root {id} is a value blob"),
-            });
-        }
-        loop {
-            let probe = self
-                .nodes
-                .try_get_with(object_key(id), |bytes| {
-                    if id & CLASS_MASK == BLOB {
-                        return decode(bytes).map(|v| Found::Value(Some(v)));
-                    }
-                    let page = NodeView::open(bytes)?;
-                    // An empty committed tree is represented by EMPTY_ROOT.
-                    // Zero-slot pages may exist only while a removal is being built.
-                    if page.len == 0 || page.validated_class()? != id & CLASS_MASK {
-                        return Err(VsdbError::Corrupt {
-                            detail: format!("invalid committed tree page {id}"),
-                        });
-                    }
-                    let slot = page.lower_bound(key, !page.leaf);
-                    if !page.leaf {
-                        return Ok(Found::Object(page.child(slot)));
-                    }
-                    if slot == page.len || page.key(slot) != key {
-                        return Ok(Found::Value(None));
-                    }
-                    match page.value_ref(slot) {
-                        LeafValueRef::Inline(value) => {
-                            decode(value).map(|v| Found::Value(Some(v)))
-                        }
-                        LeafValueRef::Blob(blob) => Ok(Found::Object(blob)),
-                    }
-                })?
-                .ok_or_else(|| VsdbError::Corrupt {
-                    detail: format!("missing reachable tree object {id}"),
-                })?;
-            match probe {
-                Found::Object(child) => {
-                    let serial = child & !CLASS_MASK;
-                    if serial == 0 || serial >= id & !CLASS_MASK {
-                        return Err(VsdbError::Corrupt {
-                            detail: format!("invalid tree child {child} in {id}"),
-                        });
-                    }
-                    id = child;
-                }
-                Found::Value(value) => return Ok(value),
-            }
-        }
+        try_lookup_with(&self.runtime, &self.nodes, self.root, key, false, decode)
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -631,12 +571,161 @@ impl Drop for ScopedPin<'_> {
     }
 }
 
-fn read_map_object(nodes: &MapxRaw, id: NodeId) -> Vec<u8> {
-    #[cfg(test)]
-    NODE_READS.with(|c| c.set(c.get() + 1));
-    nodes
-        .get(object_key(id))
-        .unwrap_or_else(|| panic!("PersistentBTree: missing object {id}"))
+trait ObjectSource {
+    fn try_get_object<R>(
+        &self,
+        id: NodeId,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>>;
+}
+
+impl ObjectSource for MapxRaw {
+    fn try_get_object<R>(
+        &self,
+        id: NodeId,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.try_get_with(object_key(id), f)
+    }
+}
+
+impl ObjectSource for MapxRawReader {
+    fn try_get_object<R>(
+        &self,
+        id: NodeId,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.try_get_with(object_key(id), f)
+    }
+}
+
+fn try_lookup_with<T>(
+    runtime: &TreeRuntime,
+    nodes: &impl ObjectSource,
+    mut id: NodeId,
+    key: &[u8],
+    use_cache: bool,
+    decode: impl Fn(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
+    use nodes::LeafValueRef;
+
+    enum Found<T> {
+        Object(NodeId),
+        Value(Option<T>),
+    }
+
+    fn check_child(parent: NodeId, child: NodeId) -> Result<NodeId> {
+        let serial = child & !CLASS_MASK;
+        if serial == 0 || serial >= parent & !CLASS_MASK {
+            return Err(VsdbError::Corrupt {
+                detail: format!("invalid tree child {child} in {parent}"),
+            });
+        }
+        Ok(child)
+    }
+
+    fn step_internal(
+        id: NodeId,
+        key: &[u8],
+        bytes: &[u8],
+        check_all_children: bool,
+    ) -> Result<NodeId> {
+        let page = NodeView::open(bytes)?;
+        if page.len == 0 || page.validated_class()? != 0 {
+            return Err(VsdbError::Corrupt {
+                detail: format!("invalid committed tree page {id}"),
+            });
+        }
+        if check_all_children {
+            for i in 0..=page.len {
+                check_child(id, page.child(i))?;
+            }
+        }
+        let slot = page.lower_bound(key, true);
+        check_child(id, page.child(slot))
+    }
+
+    if id == EMPTY_ROOT {
+        return Ok(None);
+    }
+    if id & CLASS_MASK == BLOB {
+        return Err(VsdbError::Corrupt {
+            detail: format!("tree root {id} is a value blob"),
+        });
+    }
+    loop {
+        if use_cache && id & CLASS_MASK == 0 {
+            #[cfg(test)]
+            NODE_READS.with(|c| c.set(c.get() + 1));
+            if let Some(cached) = runtime.page_cache.get(id) {
+                match step_internal(id, key, &cached, false) {
+                    Ok(child) => {
+                        id = child;
+                        continue;
+                    }
+                    Err(err) => {
+                        runtime.page_cache.remove(id);
+                        return Err(err);
+                    }
+                }
+            }
+            let (child, raw) = nodes
+                .try_get_object(id, |bytes| {
+                    let child = step_internal(id, key, bytes, true)?;
+                    Ok((child, Arc::<[u8]>::from(bytes)))
+                })?
+                .ok_or_else(|| VsdbError::Corrupt {
+                    detail: format!("missing reachable tree object {id}"),
+                })?;
+            runtime.page_cache.insert(id, raw);
+            id = child;
+            continue;
+        }
+
+        #[cfg(test)]
+        NODE_READS.with(|c| c.set(c.get() + 1));
+        let probe = nodes
+            .try_get_object(id, |bytes| {
+                if id & CLASS_MASK == BLOB {
+                    return decode(bytes).map(|v| Found::Value(Some(v)));
+                }
+                if id & CLASS_MASK == 0 {
+                    return step_internal(id, key, bytes, false).map(Found::Object);
+                }
+                let page = NodeView::open(bytes)?;
+                // An empty committed tree is represented by EMPTY_ROOT.
+                // Zero-slot pages may exist only while a removal is being built.
+                if page.len == 0 || page.validated_class()? != id & CLASS_MASK {
+                    return Err(VsdbError::Corrupt {
+                        detail: format!("invalid committed tree page {id}"),
+                    });
+                }
+                let slot = page.lower_bound(key, false);
+                if slot == page.len || page.key(slot) != key {
+                    return Ok(Found::Value(None));
+                }
+                match page.value_ref(slot) {
+                    LeafValueRef::Inline(value) => {
+                        decode(value).map(|v| Found::Value(Some(v)))
+                    }
+                    LeafValueRef::Blob(blob) => {
+                        if blob & CLASS_MASK != BLOB {
+                            return Err(VsdbError::Corrupt {
+                                detail: format!("invalid value blob {blob} in {id}"),
+                            });
+                        }
+                        check_child(id, blob).map(Found::Object)
+                    }
+                }
+            })?
+            .ok_or_else(|| VsdbError::Corrupt {
+                detail: format!("missing reachable tree object {id}"),
+            })?;
+        match probe {
+            Found::Object(blob) => id = blob,
+            Found::Value(value) => return Ok(value),
+        }
+    }
 }
 
 fn read_object(nodes: &MapxRawReader, id: NodeId) -> Vec<u8> {
@@ -707,28 +796,6 @@ fn read_cached_reader<'a>(
         PageBytes::Shared(read_cached_reader_arc(runtime, nodes, id))
     } else {
         PageBytes::Owned(read_object(nodes, id))
-    }
-}
-
-fn read_cached_map<'a>(
-    runtime: &TreeRuntime,
-    nodes: &MapxRaw,
-    id: NodeId,
-) -> PageBytes<'a> {
-    if id & CLASS_MASK == 0 {
-        #[cfg(test)]
-        NODE_READS.with(|c| c.set(c.get() + 1));
-        if let Some(cached) = runtime.page_cache.get(id) {
-            return PageBytes::Shared(cached);
-        }
-        let raw: Arc<[u8]> = nodes
-            .get(object_key(id))
-            .unwrap_or_else(|| panic!("PersistentBTree: missing object {id}"))
-            .into();
-        runtime.page_cache.insert(id, Arc::clone(&raw));
-        PageBytes::Shared(raw)
-    } else {
-        PageBytes::Owned(read_map_object(nodes, id))
     }
 }
 
@@ -1084,7 +1151,7 @@ impl PersistentBTree {
     pub(crate) fn with_pinned_branch<R>(
         &self,
         branch: BranchId,
-        f: impl FnOnce(NodeId) -> R,
+        f: impl FnOnce(NodeId) -> Result<R>,
     ) -> Result<R> {
         let reader = self.nodes.reader();
         let root = {
@@ -1107,20 +1174,16 @@ impl PersistentBTree {
             root,
             runtime: &self.runtime,
         });
-        Ok(f(root))
+        f(root)
     }
 
-    pub(crate) fn get_committed(&self, root: NodeId, key: &[u8]) -> Option<Vec<u8>> {
-        lookup(root, key, |id| {
-            read_cached_map(&self.runtime, &self.nodes, id)
-        })
-    }
-
-    pub(crate) fn contains_committed(&self, root: NodeId, key: &[u8]) -> bool {
-        find_leaf(root, key, |id| {
-            read_cached_map(&self.runtime, &self.nodes, id)
-        })
-        .is_some()
+    pub(crate) fn try_get_committed_with<T>(
+        &self,
+        root: NodeId,
+        key: &[u8],
+        decode: impl Fn(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        try_lookup_with(&self.runtime, &self.nodes, root, key, true, decode)
     }
 
     /// Capture and retain a published root while releases/recounts are
