@@ -1970,3 +1970,99 @@ fn late_reader_recount_keeps_the_writer_state_installed_after_it() {
     verified.unwrap();
     assert_eq!(map.get(main, &6_000).unwrap(), Some(2));
 }
+
+#[test]
+fn branch_head_cache_policy_covers_warm_missing_decode_and_poisoned_states() {
+    use crate::versioned::{
+        BranchId, CommitId,
+        store::{BranchHead, HEAD, row},
+    };
+    use std::cell::Cell;
+
+    let tree = PersistentBTree::new();
+    let mut nodes = MapxRaw::new();
+    let reader = nodes.reader();
+    let mut refs = tree.runtime.refs.lock();
+
+    let b1 = BranchId::from_raw(7);
+    let missing = BranchId::from_raw(99);
+    let corrupt_branch = BranchId::from_raw(100);
+    let initial = BranchHead {
+        head: CommitId::from_raw(3),
+        dirty_root: 11,
+    };
+    let updated = BranchHead {
+        head: CommitId::from_raw(4),
+        dirty_root: 22,
+    };
+
+    let loads = Cell::new(0usize);
+    assert_eq!(
+        refs.resolve_branch_with(b1, |key| {
+            assert_eq!(key, row(HEAD, b1.raw()));
+            loads.set(loads.get() + 1);
+            Ok(Some(initial))
+        })
+        .unwrap(),
+        initial
+    );
+    assert_eq!(loads.get(), 1);
+    assert_eq!(
+        refs.resolve_branch_with(b1, |_| {
+            loads.set(loads.get() + 1);
+            panic!("warm cache hit must not invoke loader");
+        })
+        .unwrap(),
+        initial
+    );
+    assert_eq!(loads.get(), 1);
+
+    refs.set_head(b1, None);
+    nodes.insert(row(HEAD, b1.raw()), initial.bytes());
+    nodes.insert(row(HEAD, corrupt_branch.raw()), [1, 2, 3]);
+
+    assert_eq!(refs.resolve_branch_raw(&nodes, b1).unwrap(), initial);
+    nodes.insert(row(HEAD, b1.raw()), updated.bytes());
+    // Both adapters hit the warm cache until invalidated.
+    assert_eq!(refs.resolve_branch_raw(&nodes, b1).unwrap(), initial);
+    assert_eq!(refs.resolve_branch_reader(&reader, b1).unwrap(), initial);
+
+    assert!(matches!(
+        refs.resolve_branch_raw(&nodes, missing),
+        Err(VsdbError::BranchNotFound { branch_id }) if branch_id == missing
+    ));
+    assert!(matches!(
+        refs.resolve_branch_reader(&reader, missing),
+        Err(VsdbError::BranchNotFound { branch_id }) if branch_id == missing
+    ));
+    assert!(!refs.heads.contains_key(&missing));
+
+    assert!(matches!(
+        refs.resolve_branch_raw(&nodes, corrupt_branch),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        refs.resolve_branch_reader(&reader, corrupt_branch),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(!refs.heads.contains_key(&corrupt_branch));
+
+    refs.poison();
+    assert!(refs.heads.is_empty());
+    let poisoned_loads = Cell::new(0usize);
+    for _ in 0..2 {
+        assert_eq!(
+            refs.resolve_branch_with(b1, |_| {
+                poisoned_loads.set(poisoned_loads.get() + 1);
+                Ok(Some(updated))
+            })
+            .unwrap(),
+            updated
+        );
+    }
+    assert_eq!(poisoned_loads.get(), 2);
+    assert!(refs.heads.is_empty());
+    assert_eq!(refs.resolve_branch_raw(&nodes, b1).unwrap(), updated);
+    assert_eq!(refs.resolve_branch_reader(&reader, b1).unwrap(), updated);
+    assert!(refs.heads.is_empty());
+}

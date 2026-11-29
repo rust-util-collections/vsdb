@@ -390,18 +390,17 @@ impl RefState {
         }
     }
 
-    pub(crate) fn resolve_branch_raw(
+    fn resolve_branch_with(
         &mut self,
-        nodes: &MapxRaw,
         branch: BranchId,
+        load: impl FnOnce([u8; 9]) -> Result<Option<BranchHead>>,
     ) -> Result<BranchHead> {
         if !self.poisoned
             && let Some(&head) = self.heads.get(&branch)
         {
             return Ok(head);
         }
-        let head = nodes
-            .try_get_with(row(HEAD, branch.raw()), BranchHead::decode)?
+        let head = load(row(HEAD, branch.raw()))?
             .ok_or(VsdbError::BranchNotFound { branch_id: branch })?;
         if !self.poisoned {
             self.heads.insert(branch, head);
@@ -409,23 +408,24 @@ impl RefState {
         Ok(head)
     }
 
+    pub(crate) fn resolve_branch_raw(
+        &mut self,
+        nodes: &MapxRaw,
+        branch: BranchId,
+    ) -> Result<BranchHead> {
+        self.resolve_branch_with(branch, |key| {
+            nodes.try_get_with(key, BranchHead::decode)
+        })
+    }
+
     pub(crate) fn resolve_branch_reader(
         &mut self,
         nodes: &MapxRawReader,
         branch: BranchId,
     ) -> Result<BranchHead> {
-        if !self.poisoned
-            && let Some(&head) = self.heads.get(&branch)
-        {
-            return Ok(head);
-        }
-        let head = nodes
-            .try_get_with(row(HEAD, branch.raw()), BranchHead::decode)?
-            .ok_or(VsdbError::BranchNotFound { branch_id: branch })?;
-        if !self.poisoned {
-            self.heads.insert(branch, head);
-        }
-        Ok(head)
+        self.resolve_branch_with(branch, |key| {
+            nodes.try_get_with(key, BranchHead::decode)
+        })
     }
 
     fn unpin(&mut self, root: NodeId) -> Vec<NodeId> {
