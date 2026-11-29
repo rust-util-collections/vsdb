@@ -382,15 +382,7 @@ impl Mapx {
         value: RawValue,
         dirty: bool,
     ) -> ValueMut<'_> {
-        ValueMut {
-            ns: self.ns.clone(),
-            prefix,
-            key,
-            value,
-            dirty,
-            unwind: UnwindMark::new(),
-            _marker: PhantomData,
-        }
+        ValueMut::new(self.ns.clone(), prefix, key, value, dirty)
     }
 
     #[inline(always)]
@@ -840,41 +832,30 @@ impl fmt::Debug for MapxIterMut<'_> {
     }
 }
 
+impl<'a> MapxIterMut<'a> {
+    fn guard(&self, (key, value): (RawKey, RawValue)) -> (RawKey, ValueIterMut<'a>) {
+        let guard = ValueMut::new(
+            self.hdr.ns.clone(),
+            self.hdr.prefix_bytes(),
+            key.clone(),
+            value,
+            false,
+        );
+        (key, guard)
+    }
+}
+
 impl<'a> Iterator for MapxIterMut<'a> {
     type Item = (RawKey, ValueIterMut<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (k, v) = self.db_iter.next()?;
-
-        let vmut = ValueIterMut {
-            ns: self.hdr.ns.clone(),
-            prefix: self.hdr.prefix_bytes(),
-            key: k.clone(),
-            value: v,
-            dirty: false,
-            unwind: UnwindMark::new(),
-            _marker: PhantomData,
-        };
-
-        Some((k, vmut))
+        self.db_iter.next().map(|entry| self.guard(entry))
     }
 }
 
 impl<'a> DoubleEndedIterator for MapxIterMut<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        let (k, v) = self.db_iter.next_back()?;
-
-        let vmut = ValueIterMut {
-            ns: self.hdr.ns.clone(),
-            prefix: self.hdr.prefix_bytes(),
-            key: k.clone(),
-            value: v,
-            dirty: false,
-            unwind: UnwindMark::new(),
-            _marker: PhantomData,
-        };
-
-        Some((k, vmut))
+        self.db_iter.next_back().map(|entry| self.guard(entry))
     }
 }
 
@@ -930,6 +911,24 @@ impl DerefMut for ValueMut<'_> {
 pub type ValueIterMut<'a> = ValueMut<'a>;
 
 impl ValueMut<'_> {
+    fn new(
+        ns: Namespace,
+        prefix: PreBytes,
+        key: RawKey,
+        value: RawValue,
+        dirty: bool,
+    ) -> Self {
+        Self {
+            ns,
+            prefix,
+            key,
+            value,
+            dirty,
+            unwind: UnwindMark::new(),
+            _marker: PhantomData,
+        }
+    }
+
     fn flush(&mut self) -> Result<()> {
         self.dirty = false;
         let mut batch = self.ns.engine().batch_begin(Ok(self.prefix));

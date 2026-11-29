@@ -429,6 +429,15 @@ fn guards_discard_edits_interrupted_by_panic() {
     assert_eq!(map.get([1]).as_deref(), Some(b"one".as_slice()));
 
     let r = catch_unwind(AssertUnwindSafe(|| {
+        let mut it = map.iter_mut();
+        let (_, mut v) = it.next_back().unwrap();
+        *v = b"half-done".to_vec();
+        panic!("interrupted reverse iteration");
+    }));
+    assert!(r.is_err());
+    assert_eq!(map.get([2]).as_deref(), Some(b"two".as_slice()));
+
+    let r = catch_unwind(AssertUnwindSafe(|| {
         let _g = map.entry(&[3]).or_insert(b"three");
         panic!("interrupted insert");
     }));
@@ -443,19 +452,78 @@ fn guard_created_while_unwinding_still_writes() {
     struct EditOnDrop<'a>(&'a mut MapxRaw);
     impl Drop for EditOnDrop<'_> {
         fn drop(&mut self) {
-            let mut g = self.0.get_mut([1]).unwrap();
-            *g = b"cleanup".to_vec();
+            {
+                let mut g = self.0.get_mut([1]).unwrap();
+                *g = b"cleanup".to_vec();
+            }
+            let (_, mut back) = self.0.iter_mut().next_back().unwrap();
+            *back = b"cleanup-back".to_vec();
         }
     }
 
     let mut map = MapxRaw::new();
     map.insert([1], b"one");
+    map.insert([2], b"two");
     let r = catch_unwind(AssertUnwindSafe(|| {
         let _cleanup = EditOnDrop(&mut map);
         panic!("unwind through a cleanup guard");
     }));
     assert!(r.is_err());
     assert_eq!(map.get([1]).as_deref(), Some(b"cleanup".as_slice()));
+    assert_eq!(map.get([2]).as_deref(), Some(b"cleanup-back".as_slice()));
+}
+
+#[test]
+fn guards_retain_iterator_lifetime_and_skip_clean_writes() {
+    use crate::basic::mapx_raw::Entry;
+
+    let ns = crate::Namespace::create().unwrap();
+    let mut map = MapxRaw::new_in(&ns);
+    map.insert([1], b"one");
+    map.insert([2], b"two");
+    map.insert([3], b"three");
+    ns.flush();
+
+    let memtable_bytes = || -> usize {
+        ns.memory_usage()
+            .shards
+            .iter()
+            .map(|s| s.active_memtable_bytes + s.immutable_memtable_bytes)
+            .sum()
+    };
+    let baseline = memtable_bytes();
+
+    {
+        let g = map.get_mut([2]).unwrap();
+        assert_eq!(&*g, b"two");
+    }
+    {
+        let mut it = map.iter_mut();
+        let (_, front) = it.next().unwrap();
+        let (_, back) = it.next_back().unwrap();
+        assert_eq!(&*front, b"one");
+        assert_eq!(&*back, b"three");
+    }
+    if let Entry::Vacant(vacant) = map.entry(&[4]) {
+        let slot = vacant.into_slot();
+        assert!(slot.is_empty());
+    }
+    assert_eq!(memtable_bytes(), baseline);
+    assert!(map.get([4]).is_none());
+
+    {
+        let mut it = map.iter_mut();
+        let (front_key, mut front) = it.next().unwrap();
+        let (back_key, mut back) = it.next_back().unwrap();
+        drop(it);
+        assert_eq!(front_key, [1]);
+        assert_eq!(back_key, [3]);
+        *front = b"ONE".to_vec();
+        *back = b"THREE".to_vec();
+    }
+    assert_eq!(map.get([1]).as_deref(), Some(b"ONE".as_slice()));
+    assert_eq!(map.get([2]).as_deref(), Some(b"two".as_slice()));
+    assert_eq!(map.get([3]).as_deref(), Some(b"THREE".as_slice()));
 }
 
 #[test]
