@@ -6,6 +6,49 @@ Compiler requirements below are historical release notes. Current development
 uses the official latest stable Rust, without a declared compatible version
 range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain).
 
+## [v19.0.5]
+
+Existing v19 stores open in place.
+
+### Fixed
+
+- `VerMap` publishes recovery row edits before sweeping unreachable pages,
+  independent of stale tree references, and sweeps orphaned objects on writable
+  reopen even when live roots match a valid checkpoint. When a removed orphan
+  commit's root may be pinned on a shared runtime, writable repair records a
+  retired-root anchor so `close()` cannot hide its pages behind a reference
+  checkpoint before the next reopen.
+- `VerMap::get` and `VerMap::contains_key` validate committed B+ tree page
+  headers, slot layouts, child serial descent, and external value blobs before
+  admitting internal pages to the cache, returning typed storage or corruption
+  errors instead of panicking or looping while preserving documented value
+  decode panics.
+- `VerMapWithProof` validates B+ tree pages and spine entry estimates during
+  incremental diff sync and full Merkle rebuilds instead of panicking on
+  missing pages or omitting keys from damaged empty leaves.
+- Branch-head resolution bypasses `RefState.heads` while a synchronous history
+  publication is in flight so branch lookups and snapshots stay monotonic with
+  `head_commit` and `log`.
+- Standalone `PersistentBTree::clone_in` cascades pin-only roots and registers
+  copied untracked objects for lazy compaction while preserving zero-reference
+  mutation roots.
+- `DagMap` finishes partially marked lines from their deepest marked descendant
+  before pruning unmarked ancestors, and `Clearing` nodes recover their
+  `genesis` root even when an ancestor was interrupted in `State::Destroying`
+  before removing its child edge.
+- `vsdb_core` validates shard directory layout before accepting an interrupted
+  initializer, follows symlinks and compares `st_dev` on opened directory
+  descriptors during durable directory creation, and propagates I/O errors when
+  probing `__SYSTEM__/__namespaces__` during bootstrap recovery.
+
+### Changed
+
+- Consolidated raw-map write-back guard construction, checked metadata
+  restoration for `SlotDex` and `Orphan` (now rejecting trailing metadata bytes
+  and misaddressed instance IDs uniformly), B+ tree branch-head cache lookup
+  and page-recount traversal, and `VecDex` search delegation to captured read
+  views.
+
 ## [v19.0.4]
 
 ### Changed
