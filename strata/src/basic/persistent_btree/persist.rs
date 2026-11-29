@@ -6,7 +6,7 @@ use crate::versioned::{
     store::{BranchHead, COMMIT, HEAD, Header, RETIRED, STAGE, record_id, row},
 };
 use std::{borrow::Cow, collections::BTreeMap};
-use vsdb_core::basic::mapx_raw::MapxRawReadView;
+use vsdb_core::basic::mapx_raw::{MapxRawBatch, MapxRawReadView};
 
 /// Structural writers are serialized by the version store's alias contract.
 struct HistoryPublication<'a>(&'a TreeRuntime);
@@ -39,6 +39,29 @@ impl Drop for HistoryPublication<'_> {
         }
         self.0.history_sequence.fetch_add(1, Ordering::Release);
     }
+}
+
+fn batch_with_rows(
+    nodes: &mut MapxRaw,
+    rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+) -> MapxRawBatch<'_> {
+    let mut batch = nodes.batch();
+    for (key, value) in rows {
+        match value {
+            Some(bytes) => batch.insert(key, bytes),
+            None => batch.remove(key),
+        }
+    }
+    batch
+}
+
+fn submit_publication(submit: impl FnOnce() -> Result<()>) -> Result<()> {
+    #[cfg(test)]
+    crate::versioned::test::before_tree_publication()?;
+    submit()?;
+    #[cfg(test)]
+    crate::versioned::test::after_tree_publication()?;
+    Ok(())
 }
 
 impl PersistentBTree {
@@ -204,6 +227,20 @@ impl PersistentBTree {
         Ok(())
     }
 
+    /// Repair catalog rows without consulting a possibly poisoned reference
+    /// graph or draining its queued page deletions. Recovery sweeps pages
+    /// after the rows are durable and accounts for pins acquired during sync.
+    pub(crate) fn publish_repair_rows(
+        &mut self,
+        rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        generation: u64,
+    ) -> Result<()> {
+        let batch = batch_with_rows(&mut self.nodes, rows);
+        let _publication = HistoryPublication::begin(&self.runtime, generation);
+        submit_publication(|| batch.commit_sync())
+            .inspect_err(|_| self.mark_refs_poisoned())
+    }
+
     pub(crate) fn publish(
         &mut self,
         rows: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
@@ -239,13 +276,7 @@ impl PersistentBTree {
                 }
             }
         }
-        let mut batch = self.nodes.batch();
-        for (k, v) in rows {
-            match v {
-                Some(bytes) => batch.insert(k, bytes),
-                None => batch.remove(k),
-            }
-        }
+        let mut batch = batch_with_rows(&mut self.nodes, rows);
         for (id, raw) in &self.pending {
             batch.insert(object_key(*id), raw);
         }
@@ -266,20 +297,14 @@ impl PersistentBTree {
         let _publication = sync_generation
             .map(|generation| HistoryPublication::begin(&self.runtime, generation));
         let mut submitted = false;
-        let submit = || {
+        let result = submit_publication(|| {
             submitted = true;
             if sync_generation.is_some() {
                 batch.commit_sync()
             } else {
                 batch.commit()
             }
-        };
-        #[cfg(test)]
-        let result = crate::versioned::test::before_tree_publication()
-            .and_then(|()| submit())
-            .and_then(|()| crate::versioned::test::after_tree_publication());
-        #[cfg(not(test))]
-        let result = submit();
+        });
         if let Err(err) = result {
             {
                 let mut refs = self.runtime.refs.lock();

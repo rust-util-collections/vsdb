@@ -204,8 +204,9 @@ Reopen validates the header, allocator ceilings, branches, reachable commit
 graph and root page headers. Writable `flush()` and consuming `close()`
 checkpoint reference counts with the map ID, header generation and a Keccak256
 digest. If the checkpoint matches and its reference graph validates, ordinary
-reopen can skip a full object walk. A missing, stale or invalid checkpoint, or
-any staged or retired marker, triggers a recount. Writable recovery can repair
+reopen can skip a full object walk. Reopen recounts references when the checkpoint
+is missing, stale or invalid, when staging or retirement markers exist, or when
+writable recovery finds an unreachable commit. Writable recovery can repair
 derived metadata and remove unreachable objects. Read-only recovery validates
 in memory and returns `VsdbError::Corrupt` if the branch-name index requires
 repair. A writable reopen rebuilds that index from the branch records.
@@ -228,3 +229,9 @@ reader, lease or restored alias shares the runtime, publication records retired
 roots at tag `05`. Runtime pins retain objects for existing snapshots. Unpinned
 dead objects are queued for a later publication or checkpoint. MMDB can
 reclaim physical disk space during compaction.
+
+During writable recovery, VSDB syncs the removal of unreachable commit records
+before deleting their pages. An interruption between those writes leaves
+unreferenced pages for a later sweep. Recovery can remove a commit record left
+by an older sweep even when its root page is already gone. Snapshots that still
+hold a root keep its pages across the sweep.

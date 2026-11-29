@@ -151,7 +151,8 @@ impl<K, V> VerMap<K, V> {
                 edits.rows.insert(k, Some(raw.to_vec()));
             }
         }
-        if self.namespace().is_read_only() && !edits.rows.is_empty() {
+        let writable = !self.namespace().is_read_only();
+        if !writable && !edits.rows.is_empty() {
             return Err(corrupt("branch name index requires writable repair"));
         }
         let mut removed_commits = 0;
@@ -202,7 +203,9 @@ impl<K, V> VerMap<K, V> {
                 }
             }
         }
-        let cached = if deep || has_anchors {
+        // A checkpoint covers the reachable graph. Removing orphan commit
+        // rows also requires finding their unpinned pages in the object store.
+        let cached = if deep || has_anchors || (writable && removed_commits > 0) {
             None
         } else if let Some(bytes) =
             self.tree.nodes.try_get_with(REFS, |raw| Ok(raw.to_vec()))?
@@ -211,23 +214,26 @@ impl<K, V> VerMap<K, V> {
         } else {
             None
         };
-        let live_objects = match cached {
-            Some(n) => n,
-            None => {
-                let refs = self.tree.required_node_refs(&roots)?;
-                let n = refs.len();
-                if deep {
-                    self.tree.verify_pages(&refs)?;
-                }
-                if !self.namespace().is_read_only() {
-                    self.tree.nodes.try_sync_wal()?;
-                }
-                self.tree.finish_ref_counts(refs, &[])?;
-                n
+        let (live_objects, recount) = if let Some(n) = cached {
+            (n, None)
+        } else {
+            let refs = self.tree.required_node_refs(&roots)?;
+            if deep {
+                self.tree.verify_pages(&refs)?;
             }
+            if writable {
+                self.tree.nodes.try_sync_wal()?;
+            }
+            (refs.len(), Some(refs))
         };
-        if !self.namespace().is_read_only() && !edits.rows.is_empty() {
-            self.publish(hdr, edits, true)?;
+        if writable && !edits.rows.is_empty() {
+            let generation = edits.advance_header(hdr, self.tree.next_id())?;
+            self.tree.publish_repair_rows(edits.rows, generation)?;
+        }
+        if let Some(refs) = recount {
+            self.tree
+                .finish_ref_counts(refs, &[])
+                .inspect_err(|_| self.tree.mark_refs_poisoned())?;
         }
         Ok(GcStats {
             live_objects,
