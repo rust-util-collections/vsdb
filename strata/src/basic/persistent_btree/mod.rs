@@ -36,7 +36,7 @@ use crate::{
     },
     versioned::{
         BranchId, Commit, CommitId,
-        store::{BranchHead, HEAD, Header, RETIRED, row},
+        store::{BranchHead, HEAD, Header, RETIRED, record_id, row},
     },
 };
 use parking_lot::Mutex;
@@ -1132,6 +1132,11 @@ impl PersistentBTree {
     }
 
     #[inline]
+    pub(crate) fn is_shared_runtime(&self) -> bool {
+        Arc::strong_count(&self.runtime) > 1
+    }
+
+    #[inline]
     pub(crate) fn history_unchanged(&self, sequence: u64) -> bool {
         if sequence & 1 != 0 {
             // A sync may spend most of its time waiting for its WAL fence.
@@ -1869,11 +1874,23 @@ impl PersistentBTree {
         // meta snapshot, `next_id` may lag behind nodes already written to
         // the engine; allocating over them would mutate live (or pending
         // lazy-delete) nodes in place and corrupt shared snapshots.
+        let writable_version_store =
+            self.stage.is_some() && !self.namespace().is_read_only();
+        let mut new_zombies = HashSet::new();
         let mut max_id = 0;
         let mut dead_keys = Vec::new();
         let mut dead_internal = Vec::new();
         let mut cursor = self.nodes.try_range(..)?;
         while let Some((k, _)) = cursor.try_step_next()? {
+            if self.stage.is_some() && k.first() == Some(&RETIRED) {
+                let id = record_id(k)?;
+                if refs.pins.contains_key(&id) {
+                    new_zombies.insert(id);
+                } else if writable_version_store {
+                    dead_keys.push(k.to_vec());
+                }
+                continue;
+            }
             let Some(id) = object_id(k) else {
                 continue;
             };
@@ -1894,6 +1911,9 @@ impl PersistentBTree {
             Ordering::AcqRel,
         );
 
+        if self.stage.is_some() {
+            refs.zombies = new_zombies;
+        }
         refs.ambiguous_staged.clear();
         refs.install(new_refs);
         drop(refs);

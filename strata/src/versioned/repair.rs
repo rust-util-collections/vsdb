@@ -156,6 +156,7 @@ impl<K, V> VerMap<K, V> {
             return Err(corrupt("branch name index requires writable repair"));
         }
         let mut removed_commits = 0;
+        let mut orphan_roots = Vec::new();
         let mut commit_rows = self.try_tag_range(COMMIT)?;
         while let Some((k, v)) = commit_rows.try_step_next()? {
             let id = CommitId::from_raw(record_id(k)?);
@@ -172,17 +173,17 @@ impl<K, V> VerMap<K, V> {
                     edits.write_commit(&commit);
                 }
             } else {
+                if commit.root != EMPTY_ROOT {
+                    orphan_roots.push(commit.root);
+                }
                 edits.rows.insert(row(COMMIT, id.raw()).to_vec(), None);
                 removed_commits += 1;
             }
         }
         drop(commit_rows);
-        for root in roots
-            .iter()
-            .copied()
-            .filter(|r| *r != EMPTY_ROOT)
-            .collect::<HashSet<_>>()
-        {
+        let live_roots: HashSet<_> =
+            roots.iter().copied().filter(|r| *r != EMPTY_ROOT).collect();
+        for &root in &live_roots {
             let leaf = self
                 .tree
                 .nodes
@@ -200,6 +201,15 @@ impl<K, V> VerMap<K, V> {
                 has_anchors = true;
                 if tag != RETIRED || !self.tree.keep_pin_marker(id) {
                     edits.rows.insert(k.to_vec(), None);
+                }
+            }
+        }
+        if writable && self.tree.is_shared_runtime() {
+            for zroot in orphan_roots {
+                if !live_roots.contains(&zroot) {
+                    edits
+                        .rows
+                        .insert(row(RETIRED, zroot).to_vec(), Some(Vec::new()));
                 }
             }
         }

@@ -5071,6 +5071,7 @@ fn repair_legacy_orphan_after_rejected_bulk_load() {
 
 #[test]
 fn repair_preserves_a_snapshot_acquired_during_publication() {
+    use super::store::RETIRED;
     use crate::basic::persistent_btree::object_key;
     let (mut map, _, orphan) = map_with_unreachable_commit();
     let page = object_key(map.get_commit(orphan).unwrap().root);
@@ -5087,6 +5088,56 @@ fn repair_preserves_a_snapshot_acquired_during_publication() {
     drop(snapshot);
     map.verify_and_gc().unwrap();
     assert!(!map.tree.nodes.contains_key(page));
+
+    // When a snapshot of a removed orphan commit (acquired before or during
+    // repair publication) outlives `close()`, `[0x05]` RETIRED must remain on
+    // disk so the next writable reopen skips the `[0x07]` REFS checkpoint and
+    // sweeps the orphaned pages.
+    for during_publish in [false, true] {
+        let (mut map, live, orphan) = map_with_unreachable_commit();
+        let id = map.save_meta().unwrap();
+        let orphan_root = map.get_commit(orphan).unwrap().root;
+        let page = object_key(orphan_root);
+        let retired = row(RETIRED, orphan_root);
+        let snapshot = if during_publish {
+            let reader = map.reader();
+            let (tx, rx) = std::sync::mpsc::channel();
+            PUBLICATION_HOOK.set(Some(Box::new(move || {
+                tx.send(reader.at(orphan)?).unwrap();
+                Ok(())
+            })));
+            assert_eq!(map.verify_and_gc().unwrap().removed_commits, 1);
+            rx.try_recv().unwrap()
+        } else {
+            let snap = map.at(orphan).unwrap();
+            assert_eq!(map.verify_and_gc().unwrap().removed_commits, 1);
+            snap
+        };
+        assert_eq!(snapshot.get(&2), Some(20));
+        map.close().unwrap();
+        assert_eq!(snapshot.get(&2), Some(20));
+        drop(snapshot);
+
+        let reopened = VerMap::<u32, u32>::from_meta(id).unwrap();
+        assert!(!reopened.tree.nodes.contains_key(page));
+        assert!(!reopened.tree.nodes.contains_key(retired));
+        assert_eq!(reopened.at(live).unwrap().get(&1), Some(10));
+    }
+
+    // If the snapshot drops *before* `close()`, `close()` drains both the
+    // orphaned pages and the `[0x05]` RETIRED marker so no anchor remains.
+    let (mut map, _, orphan) = map_with_unreachable_commit();
+    let id = map.save_meta().unwrap();
+    let orphan_root = map.get_commit(orphan).unwrap().root;
+    let page = object_key(orphan_root);
+    let retired = row(RETIRED, orphan_root);
+    let snapshot = map.at(orphan).unwrap();
+    assert_eq!(map.verify_and_gc().unwrap().removed_commits, 1);
+    drop(snapshot);
+    map.close().unwrap();
+    let raw = VerMap::<u32, u32>::from_meta(id).unwrap();
+    assert!(!raw.tree.nodes.contains_key(page));
+    assert!(!raw.tree.nodes.contains_key(retired));
 }
 
 #[test]
