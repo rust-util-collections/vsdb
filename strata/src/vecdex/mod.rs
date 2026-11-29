@@ -1169,7 +1169,7 @@ where
 
     /// Searches for the `k` nearest neighbors of the query vector.
     pub fn search(&self, query: &[S], k: usize) -> Result<Vec<(K, S)>> {
-        self.search_internal(query, k, None, None)
+        self.read_view().search(query, k)
     }
 
     /// Searches with a custom `ef` (beam width) for recall/speed tradeoff.
@@ -1179,7 +1179,7 @@ where
     /// [`len`](Self::len) visits every vector, including in older disconnected
     /// graphs, without rebuilding stored edges. Smaller beams remain approximate.
     pub fn search_ef(&self, query: &[S], k: usize, ef: usize) -> Result<Vec<(K, S)>> {
-        self.search_internal(query, k, Some(ef), None)
+        self.read_view().search_ef(query, k, ef)
     }
 
     /// Searches with a key predicate evaluated during beam search.
@@ -1202,7 +1202,7 @@ where
         k: usize,
         predicate: impl Fn(&K) -> bool,
     ) -> Result<Vec<(K, S)>> {
-        self.search_internal(query, k, None, Some(Filter::Typed(&predicate)))
+        self.read_view().search_with_filter(query, k, predicate)
     }
 
     /// Filtered search with a custom `ef` (beam width).
@@ -1213,7 +1213,8 @@ where
         ef: usize,
         predicate: impl Fn(&K) -> bool,
     ) -> Result<Vec<(K, S)>> {
-        self.search_internal(query, k, Some(ef), Some(Filter::Typed(&predicate)))
+        self.read_view()
+            .search_ef_with_filter(query, k, ef, predicate)
     }
 
     /// Searches with a predicate evaluated directly against encoded key bytes.
@@ -1240,7 +1241,7 @@ where
         k: usize,
         predicate: impl Fn(&[u8]) -> bool,
     ) -> Result<Vec<(K, S)>> {
-        self.search_internal(query, k, None, Some(Filter::Raw(&predicate)))
+        self.read_view().search_with_raw_filter(query, k, predicate)
     }
 
     /// Raw encoded-key filtered search with a custom `ef` (beam width).
@@ -1254,7 +1255,8 @@ where
         ef: usize,
         predicate: impl Fn(&[u8]) -> bool,
     ) -> Result<Vec<(K, S)>> {
-        self.search_internal(query, k, Some(ef), Some(Filter::Raw(&predicate)))
+        self.read_view()
+            .search_ef_with_raw_filter(query, k, ef, predicate)
     }
 
     /// Iterates `(node_id, max_layer)` over the committed node-info rows.
@@ -1266,16 +1268,6 @@ where
                 decode_layer(&raw_val).unwrap(),
             )
         })
-    }
-
-    fn search_internal(
-        &self,
-        query: &[S],
-        k: usize,
-        ef: Option<usize>,
-        filter: Option<Filter<'_, K>>,
-    ) -> Result<Vec<(K, S)>> {
-        self.read_view().search_internal(query, k, ef, filter)
     }
 
     /// Removes a vector by user key. Returns `true` if the key existed.
@@ -1635,7 +1627,7 @@ fn tag_bounds(tag: u8) -> std::ops::Range<[u8; 1]> {
     [tag]..[tag + 1]
 }
 
-pub(super) enum Filter<'a, K> {
+enum Filter<'a, K> {
     Typed(&'a dyn Fn(&K) -> bool),
     Raw(&'a dyn Fn(&[u8]) -> bool),
 }

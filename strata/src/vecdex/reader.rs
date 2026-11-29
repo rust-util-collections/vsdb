@@ -137,7 +137,7 @@ impl<K: KeyEnDe, D: DistanceMetric<S>, S: Scalar> VecDexReadView<'_, K, D, S> {
         self.search_internal(query, k, Some(ef), Some(Filter::Raw(&predicate)))
     }
 
-    pub(super) fn search_internal(
+    fn search_internal(
         &self,
         query: &[S],
         k: usize,

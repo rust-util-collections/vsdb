@@ -3013,3 +3013,112 @@ fn fallible_operations_propagate_sst_corruption_without_panicking() {
     crate::Namespace::close_by_id(ns_id).unwrap();
     crate::Namespace::destroy(ns_id).unwrap();
 }
+
+#[test]
+fn all_six_live_search_variants_match_captured_view_and_isolate_later_writes() {
+    let mut idx = VecDex::<u32, L2>::new(HnswConfig {
+        dim: 4,
+        m: 8,
+        m_max0: 16,
+        ef_construction: 64,
+        ef_search: 32,
+    })
+    .unwrap();
+    let items: Vec<(u32, Vec<f32>)> = (0..128u32)
+        .map(|k| (k, vec![k as f32, (k % 5) as f32, (k % 11) as f32, 1.0]))
+        .collect();
+    idx.insert_batch(&items).unwrap();
+
+    let query = [40.0f32, 0.0, 7.0, 1.0];
+    let k = 6;
+    let ef = 48;
+    let typed_pred = |key: &u32| key % 3 == 0;
+    let allowed_raw: std::collections::HashSet<Vec<u8>> = (0..128u32)
+        .filter(|key| key % 3 == 0)
+        .map(|key| key.encode_key())
+        .collect();
+    let raw_pred = |raw: &[u8]| allowed_raw.contains(raw);
+
+    let assert_bits_eq = |left: &[(u32, f32)], right: &[(u32, f32)]| {
+        let to_bits = |rows: &[(u32, f32)]| -> Vec<(u32, u32)> {
+            rows.iter().map(|&(id, d)| (id, d.to_bits())).collect()
+        };
+        assert_eq!(to_bits(left), to_bits(right));
+    };
+
+    let reader = idx.reader();
+    let view = reader.read_view();
+
+    let s_base = idx.search(&query, k).unwrap();
+    let s_ef = idx.search_ef(&query, k, ef).unwrap();
+    let s_filt = idx.search_with_filter(&query, k, typed_pred).unwrap();
+    let s_ef_filt = idx
+        .search_ef_with_filter(&query, k, ef, typed_pred)
+        .unwrap();
+    let s_raw = idx.search_with_raw_filter(&query, k, raw_pred).unwrap();
+    let s_ef_raw = idx
+        .search_ef_with_raw_filter(&query, k, ef, raw_pred)
+        .unwrap();
+
+    assert_bits_eq(&s_base, &view.search(&query, k).unwrap());
+    assert_bits_eq(&s_ef, &view.search_ef(&query, k, ef).unwrap());
+    assert_bits_eq(
+        &s_filt,
+        &view.search_with_filter(&query, k, typed_pred).unwrap(),
+    );
+    assert_bits_eq(
+        &s_ef_filt,
+        &view
+            .search_ef_with_filter(&query, k, ef, typed_pred)
+            .unwrap(),
+    );
+    assert_bits_eq(
+        &s_raw,
+        &view.search_with_raw_filter(&query, k, raw_pred).unwrap(),
+    );
+    assert_bits_eq(
+        &s_ef_raw,
+        &view
+            .search_ef_with_raw_filter(&query, k, ef, raw_pred)
+            .unwrap(),
+    );
+    assert_bits_eq(&s_filt, &s_raw);
+    assert_bits_eq(&s_ef_filt, &s_ef_raw);
+
+    // Mutate the live index; the captured view must keep returning the snapshot state.
+    let exact_key = 999u32;
+    let exact_raw = exact_key.encode_key();
+    idx.insert(&exact_key, &query).unwrap();
+    assert_eq!(idx.search(&query, 1).unwrap()[0].0, exact_key);
+    assert_eq!(
+        idx.search_ef_with_raw_filter(&query, 1, ef, |raw| {
+            raw == exact_raw.as_slice() || raw_pred(raw)
+        })
+        .unwrap()[0]
+            .0,
+        exact_key
+    );
+
+    assert_bits_eq(&s_base, &view.search(&query, k).unwrap());
+    assert_bits_eq(&s_ef, &view.search_ef(&query, k, ef).unwrap());
+    assert_bits_eq(
+        &s_filt,
+        &view.search_with_filter(&query, k, typed_pred).unwrap(),
+    );
+    assert_bits_eq(
+        &s_ef_filt,
+        &view
+            .search_ef_with_filter(&query, k, ef, typed_pred)
+            .unwrap(),
+    );
+    assert_bits_eq(
+        &s_raw,
+        &view.search_with_raw_filter(&query, k, raw_pred).unwrap(),
+    );
+    assert_bits_eq(
+        &s_ef_raw,
+        &view
+            .search_ef_with_raw_filter(&query, k, ef, raw_pred)
+            .unwrap(),
+    );
+}
