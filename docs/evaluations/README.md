@@ -12,7 +12,6 @@ instructions for reproducing its workload.
 | Measurement | Report and comparison |
 | --- | --- |
 | Write latency, throughput and memory | One hot shard and all 16 shards, under paced and saturated load. [Adapter measurements](v18-adapter/README.md) |
-| DagMap and VerMap write submissions | One- and two-write DagMap child creation, and four dependent VerMap updates submitted separately or in a single working edit. [Publication measurements](v18-publication/README.md) |
 | Ordered-tree lookup and scan latency | Warm reads on 32,768 keys, with separate stock-runtime and prototype controls. [Stock tree comparison](v18-tree-v5/stock/README.md) · [Tree implementation decision](v18-tree-v5/README.md#tree-implementation-decision) |
 | End-to-end VecDex queries | Warm searches on an identical 8,192-node graph, including verification of ordered IDs and distances. [Complete query comparison](v18-vecdex-v5/README.md) |
 

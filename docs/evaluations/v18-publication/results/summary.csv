@@ -1,4 +1,0 @@
-case,control_p99_us,compared_p99_us,paired_gain_pct,min_gain_pct,max_gain_pct,max_aa_pct,favorable_pairs,qualified_pairs,control_median_ops_s,compared_median_ops_s
-placement,1075.875,79.54,85.712,-2.655,98.517,240.503,4,5,3000,3000
-v4-hot,2403.944,875.449,70.185,-273.033,78.367,468.986,3,5,3000,3000
-v4-split,76.414,71.673,3.48,-2.431,10.533,331.273,4,5,3000,3000

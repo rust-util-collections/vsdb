@@ -36,7 +36,7 @@ Assess platform correctness against the [supported architectures](compatibility-
 | VecDex | [Query state, staged neighbor reads and mutation publication](../../strata/src/vecdex/mod.rs), [HNSW traversal](../../strata/src/vecdex/hnsw.rs), [shared row overlay](../../strata/src/common/staged.rs) | [VecDex](patterns/vecdex.md) · [Graph tests](../../strata/src/vecdex/test.rs) |
 | Shared codecs, frames, readers, guards and staged writes | [Typed infrastructure](../../strata/src/common), [error types](../../core/src/common/error.rs) | [Map keys and guards](patterns/maps.md) · [Compatibility](compatibility-policy.md) |
 | Public exports and build | [Core exports](../../core/src/lib.rs), [typed exports](../../strata/src/lib.rs), [runtime dependency](../../Cargo.toml) | [Compatibility](compatibility-policy.md) · [Validation](commit-protocol.md#final-workspace-gate) |
-| Workload measurements | [Adapter memory and throughput](../evaluations/v18-adapter/README.md), [collection publications](../evaluations/v18-publication/README.md), [VecDex queries](../evaluations/v18-vecdex-v5/README.md), [tree controls](../evaluations/v18-tree-v5/README.md) | Use each report's named revisions, driver and verification procedure. |
+| Workload measurements | [Adapter memory and throughput](../evaluations/v18-adapter/README.md), [VecDex queries](../evaluations/v18-vecdex-v5/README.md), [tree controls](../evaluations/v18-tree-v5/README.md) | Use each report's named revisions, driver and verification procedure. |
 
 ### Full-repository coverage
 
@@ -124,7 +124,7 @@ aggregate bytes/s. For paced writes, include arrival-to-ack p99, unserved
 work and end-of-window storage debt. For queries, check ordered results and
 time the whole API call. Use actual I/O counters for device-read claims.
 A result from an archived patch describes the binary built from that patch.
-[Adapter trials](../evaluations/v18-adapter/README.md) · [Publication trials](../evaluations/v18-publication/README.md) · [VecDex query controls](../evaluations/v18-vecdex-v5/README.md)
+[Adapter trials](../evaluations/v18-adapter/README.md) · [VecDex query controls](../evaluations/v18-vecdex-v5/README.md)
 
 ## 4. Deterministic / style
 

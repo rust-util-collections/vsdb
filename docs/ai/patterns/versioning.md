@@ -51,7 +51,7 @@ the callback or an unwind publishes none of its overlay. A read-only
 callback leaves the generation unchanged and submits no write or fence.
 Drop the private lease before publishing a changed root. Check that a real
 external snapshot can still read the previous values after publication.
-[Working-edit tests](../../../strata/src/versioned/test.rs) · [Leased page checks](btree.md) · [Write-submission measurements](../../evaluations/v18-publication/README.md)
+[Working-edit tests](../../../strata/src/versioned/test.rs) · [Leased page checks](btree.md)
 
 ## Publication and repair checks
 
