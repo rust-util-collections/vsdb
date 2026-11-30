@@ -13,7 +13,7 @@ for arm in v4 control candidate; do
     if [[ $arm == candidate ]]; then git -C "$work/$arm" apply "$evidence/leaf-header.patch"; fi
     mkdir -p "$work/$arm/strata/examples"
     cp "$evidence/probe.rs" "$work/$arm/strata/examples/profile_tree_leaf.rs"
-    (cd "$work/$arm" && CARGO_TARGET_DIR="$work/target-$arm" cargo +stable build --release -p vsdb --example profile_tree_leaf)
+    (cd "$work/$arm" && CARGO_TARGET_DIR="$work/target-$arm" cargo build --release -p vsdb --example profile_tree_leaf)
     cp "$work/target-$arm/release/examples/profile_tree_leaf" "$work/$arm-probe"
 done
 python3 -B "$evidence/run.py" "$work/control-probe" "$work/candidate-probe" "$work/v4-probe" "$work/trials.csv" --scratch "$work/dbs" --cpu 4

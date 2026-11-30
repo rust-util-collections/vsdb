@@ -195,9 +195,8 @@ uncommitted and report it. Never revert unowned edits.
 1. **Aggregate re-review** of `starting_HEAD..HEAD` (skip if nothing was
    committed): cross-commit interactions, missed callers/error paths, and
    alignment with docs and guides.
-2. **Toolchain:** `rustup update stable` (`compatibility-policy.md` §Rust
-   toolchain). If offline, use the installed stable toolchain and report
-   `rustc -V`.
+2. **Toolchain:** use the host's installed toolchain as-is; do not update it
+   (`compatibility-policy.md` §Rust toolchain). Report `rustc -V`.
 3. **Gate** — pick the first matching row:
 
    | Condition | Gate |

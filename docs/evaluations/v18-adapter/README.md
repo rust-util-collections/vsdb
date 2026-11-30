@@ -123,7 +123,7 @@ diff -u upgrade.csv "$out/upgrade.csv"
 ```
 
 For fresh measurements start from a full VSDB clone on Linux with Python 3,
-stable Rust, `taskset`, `findmnt` and Btrfs utilities. Run from the VSDB
+the host's installed Rust toolchain, `taskset`, `findmnt` and Btrfs utilities. Run from the VSDB
 repository root with CPUs 4–7 and a fresh scratch directory on local Btrfs.
 Keep each revision's Cargo target directory separate.
 

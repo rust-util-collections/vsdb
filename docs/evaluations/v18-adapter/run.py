@@ -69,7 +69,7 @@ with gzip.open(a.output, "xt") as out:
     binaries = ["v4","v5-16m","v5","v4-alloc","v5-alloc"]
     write({"section":"metadata","cpus":a.cpus,"kernel":output(["uname","-srmo"]),
            "processor":next(line.split(":",1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")),
-           "rustc":output(["rustc","+stable","-Vv"]),"filesystem":output(["findmnt","-T",a.scratch,"-n","-o","SOURCE,FSTYPE,OPTIONS"]),
+           "rustc":output(["rustc", "-Vv"]),"filesystem":output(["findmnt","-T",a.scratch,"-n","-o","SOURCE,FSTYPE,OPTIONS"]),
            "compression":output(["btrfs","property","get",a.scratch,"compression"]),"seed_base":20261126,
            "repetitions":a.repetitions,"ops":a.ops,"seconds":a.seconds,
            "sha256":{b:hashlib.sha256((bin_dir/b).read_bytes()).hexdigest() for b in binaries}})

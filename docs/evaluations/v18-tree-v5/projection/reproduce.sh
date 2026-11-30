@@ -14,7 +14,7 @@ for arm in v4 control candidate; do
     cp "$evidence/probe.rs" "$examples/profile_tree_projection.rs"
     sed -e '/^pub(super) fn run/,$d' -e '/^use super::/d' "$repo/docs/evaluations/v18-adapter/alloc.rs" > "$examples/profile_tree_projection_alloc.rs"
     cat "$evidence/alloc_case.rs" >> "$examples/profile_tree_projection_alloc.rs"
-    (cd "$work/$arm" && CARGO_TARGET_DIR="$work/target-$arm" cargo +stable build --release -p vsdb --example profile_tree_projection --example profile_tree_projection_alloc)
+    (cd "$work/$arm" && CARGO_TARGET_DIR="$work/target-$arm" cargo build --release -p vsdb --example profile_tree_projection --example profile_tree_projection_alloc)
     cp "$work/target-$arm/release/examples/profile_tree_projection" "$work/$arm-probe"
     mkdir "$work/alloc-db-$arm"
     taskset -c 4 "$work/target-$arm/release/examples/profile_tree_projection_alloc" "$work/alloc-db-$arm" > "$work/alloc-$arm.txt"

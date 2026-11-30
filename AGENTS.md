@@ -28,10 +28,11 @@ these architectures. Other targets carry no testing or correctness guarantee.
 
 ## Build & Test
 
-Use the official latest stable Rust for edits, dependency updates, CI and
-releases. Update and select stable before validation. Define no compatible
-compiler range or minimum version. Keep `rust-version`, numeric toolchain
-pins and older-compiler compatibility shims out of the workspace. Building
+Use the host's installed Rust toolchain as-is for edits, dependency updates, CI and
+releases; never check for or update to a newer official release. Define no
+compatible compiler range or minimum version. Keep `rust-version`,
+`rust-toolchain.toml`, numeric toolchain pins and older-compiler compatibility
+shims out of the workspace. Building
 MMDB's bundled Zstd backend also requires a C toolchain.
 [Rust toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain)
 

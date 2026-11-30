@@ -8,7 +8,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   build:
@@ -17,10 +16,10 @@ jobs:
     - uses: actions/checkout@v4
 
     - name: Check formatting
-      run: rustup update stable; rustup component add rustfmt; cargo fmt --all -- --check
+      run: rustup component add rustfmt; cargo fmt --all -- --check
 
     - name: Build
-      run: rustup update stable; rustup component add clippy; make lint
+      run: rustup component add clippy; make lint
 
     - name: Run tests
-      run: rustup update stable; make test
+      run: make test

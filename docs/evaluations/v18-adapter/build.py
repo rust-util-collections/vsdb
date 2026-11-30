@@ -32,7 +32,7 @@ name = "profile"
 path = "profile.rs"
 """)
 features=",".join(key for key in ("v5","allocations") if getattr(a,key))
-cmd=["cargo","+stable","build","--manifest-path",str(a.workdir/"Cargo.toml"),"--release","--message-format=json"]
+cmd=["cargo", "build","--manifest-path",str(a.workdir/"Cargo.toml"),"--release","--message-format=json"]
 if features:cmd +=["--features",features]
 # The standalone build may inherit a scratch target directory from its caller.
 result=subprocess.run(cmd,stdout=subprocess.PIPE,text=True,check=True)

@@ -21,14 +21,14 @@ runtime behavior, review and release validation.
 
 ## Rust toolchain
 
-Use the official latest stable Rust for edits, dependency updates, formatting,
-Clippy, tests, CI and releases. Run `rustup update stable` before Rust validation
-and select it with `RUSTUP_TOOLCHAIN=stable` or `cargo +stable`; an installed
-channel named `stable` may need updating.
+Use the Rust toolchain installed on the host, as-is, for edits, dependency updates,
+formatting, Clippy, tests, CI and releases, through plain `cargo`. Do not check for
+newer official Rust releases, run `rustup update`, or select a channel with
+`RUSTUP_TOOLCHAIN` or `cargo +stable`.
 
 The repository defines no compatible compiler range or minimum Rust version.
-Do not add `rust-version`, numeric toolchain pins, minimum-version CI jobs or
-compatibility shims for older compilers.
+Do not add `rust-version`, `rust-toolchain.toml`, numeric toolchain pins,
+minimum-version CI jobs or compatibility shims for older compilers.
 
 Historical CHANGELOG and evaluation baselines retain the toolchain notes
 recorded at the time. This toolchain policy does not authorize public API or

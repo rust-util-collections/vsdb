@@ -87,6 +87,6 @@ fn profile_pins<'a>(pins: impl Iterator<Item=&'a mmdb::PinnedSlice>) {
 
 env = os.environ.copy()
 env.setdefault("CARGO_TARGET_DIR", str(store / "build"))
-subprocess.run(["cargo", "+stable", "build", "--release", "-p", "vsdb", "--example", "v18_vecdex_probe"],
+subprocess.run(["cargo", "build", "--release", "-p", "vsdb", "--example", "v18_vecdex_probe"],
                cwd=work, env=env, check=True)
 shutil.copy2(Path(env["CARGO_TARGET_DIR"]) / "release/examples/v18_vecdex_probe", store / name)
