@@ -1,6 +1,6 @@
 # VSDB Review Core
 
-Shared evidence standard and source map for the four project skills.
+Shared evidence standard and source map for the review and commit skills (`$x-review`, `$x-fix`, `$x-commit`, `$x-overhaul`).
 
 This is a correctness review of the local Rust database. State findings in terms
 of collection results, persisted state, resource lifetime, and documented API
@@ -49,8 +49,8 @@ each skill's `SKILL.md` and `agents/openai.yaml`.
 
 Use the [documentation index](../README.md) to locate current API guides,
 implemented design and historical evidence. Check the current changelog
-section against code. Within design records, distinguish implemented contracts,
-measurements at named revisions and deferred proposals. Preserve the recorded
+section against code. Within design guides and evaluations, distinguish implemented
+contracts from measurements at named revisions. Preserve the recorded
 revision and workload when referencing an evaluation. For skill changes,
 check the explicit invocation policy and the references used by that workflow.
 
