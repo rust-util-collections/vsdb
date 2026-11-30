@@ -57,17 +57,18 @@ environment variables inside parallel tests.
 ## Skills
 
 Project skills live under `.agents/skills/<name>/SKILL.md` and are
-explicitly invoked with `$x-review`, `$x-fix`, `$x-commit` or `$x-overhaul`.
+listed below for explicit invocation.
 Invocation arguments are plain prompt text; run the selected skill's preflight
 commands explicitly. Each skill's `agents/openai.yaml` preserves explicit-only
 selection with `allow_implicit_invocation: false`.
 
 | Skill | Input | Result |
 | --- | --- | --- |
+| [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) | All project documentation by default, or selected paths. | Consolidates guides and skill instructions and corrects stale references in the working tree. |
 | [`$x-review`](.agents/skills/x-review/SKILL.md) | Latest commit by default, or a count, hash, range, `staged`, `worktree` or `all`. Optional `--fix`. | Reviews regressions and reconciles the audit registry. Only `--fix` edits code. |
 | [`$x-fix`](.agents/skills/x-fix/SKILL.md) | Open findings in the [audit registry](docs/audit.md). Takes no arguments. | Verifies and resolves entries, with one local commit per root cause. |
 | [`$x-commit`](.agents/skills/x-commit/SKILL.md) | Intended worktree changes, optionally restricted by Git pathspecs. | Reviews, fixes, validates and commits the intended units. Unfixed defects go to the registry. |
-| [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) | Same review scopes as `$x-review`. Takes one scope at most. | Reviews the scope, fixes confirmed defects and creates local commits. The `staged` and `worktree` scopes also commit the selected work. |
+| [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) | Same review scopes as `$x-review`. Takes one scope at most. | Checks documentation first, reviews the scope, fixes confirmed defects and creates local commits. The `staged` and `worktree` scopes also commit the selected work. |
 
 ### Shared skill guidance
 

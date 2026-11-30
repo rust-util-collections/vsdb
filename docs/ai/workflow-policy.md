@@ -1,7 +1,6 @@
 # Workflow Safety and Atomic Commit Policy
 
-SSOT safety for `$x-review`, `$x-commit`, `$x-fix`, `$x-overhaul`. Skills must
-not weaken it.
+Project skills must follow these shared workflow rules.
 
 **Hard rules:** user-invoked only · local commits and release tags (never push) ·
 no history rewrite · one independent issue per commit · no automatic PR or major bump.
@@ -13,7 +12,7 @@ Version bumps require the local annotated release tag defined in
 
 [AGENTS.md](../../AGENTS.md) is the shared repository entrypoint. Skills live
 under [`.agents/skills/`](../../.agents/skills/) and are explicitly invoked with
-`$x-review`, `$x-fix`, `$x-commit` or `$x-overhaul`. Each skill's
+the names in the [skill list](../../AGENTS.md#skills). Each skill's
 `agents/openai.yaml` sets `allow_implicit_invocation: false`. Read arguments from
 the user's invocation text and execute preflight commands explicitly; skill
 files do not substitute arguments or execute embedded shell commands.

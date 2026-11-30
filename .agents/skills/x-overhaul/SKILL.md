@@ -77,6 +77,8 @@ Use the [review core](../../../docs/ai/review-core.md#1-context) for shared chec
 
 ## Phase 1 — Map
 
+Apply [`x-tidy-docs`](../x-tidy-docs/SKILL.md) to the frozen selection first. For `all`, cover all tracked guides and skill metadata. For a diff, check the documentation affected by that diff. Queue in-scope repairs in the existing ledger for Phase 3.
+
 Assign each in-scope source or test to the operation it supports in the
 [subsystem map](../../../docs/ai/review-core.md#subsystem-map). Classify
 build files, skills and evidence using the full-repository coverage rules.
