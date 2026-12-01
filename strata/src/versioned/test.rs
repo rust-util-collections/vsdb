@@ -4953,6 +4953,16 @@ pub(crate) fn before_tree_publication() -> crate::Result<()> {
 pub(crate) fn after_tree_publication() -> crate::Result<()> {
     AFTER_PUBLICATION_HOOK.take().map_or(Ok(()), |hook| hook())
 }
+thread_local! {
+    static STAGED_CLEANUP_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Makes the next abandoned-build cleanup batch fail before it applies.
+fn fail_next_staged_cleanup() {
+    STAGED_CLEANUP_FAILURE.with(|flag| flag.set(true));
+}
+pub(crate) fn take_staged_cleanup_failure() -> bool {
+    STAGED_CLEANUP_FAILURE.with(|flag| flag.replace(false))
+}
 
 fn map_with_unreachable_commit() -> (VerMap<u32, u32>, CommitId, CommitId) {
     let mut map = VerMap::<u32, u32>::new();
@@ -5871,6 +5881,42 @@ fn rejected_final_publication_reclaims_spilled_stage_markers_and_blobs() {
     assert_eq!(reopened.get(main, &10_000).unwrap(), Some(vec![11]));
     let stats = reopened.verify_and_gc().unwrap();
     assert_eq!(stats.live_objects, 1);
+}
+
+#[test]
+fn failed_staged_cleanup_reclaims_abandoned_chunks_after_recount() {
+    let mut map = VerMap::<u32, Vec<u8>>::new();
+    let main = map.main_branch();
+    map.insert(main, &0, &vec![7]).unwrap();
+    let id = map.save_meta().unwrap();
+
+    // The rejected bulk load spills more than 16 MiB into staged chunks.
+    // Its cleanup batch then fails before applying, so the abandoned pages
+    // and blobs stay durable while the in-memory counts still name them as
+    // build-local nodes. Cleanup must follow ownership by the published
+    // roots, not the stale count map.
+    fail_next_staged_cleanup();
+    let input = (0..1_100)
+        .map(|i| (i, vec![i as u8; 16_384]))
+        .chain([(0, vec![99])]);
+    assert!(matches!(
+        map.bulk_load(main, input),
+        Err(VsdbError::InvalidConfig { .. })
+    ));
+
+    // The next publication drains the deferred removals, and the checkpoint
+    // written afterwards must not hide the abandoned objects.
+    map.insert(main, &9_999, &vec![9]).unwrap();
+    map.flush().unwrap();
+    assert_eq!(map.records(super::store::STAGE).count(), 0);
+    assert_eq!(map.records(0x12).count(), 0);
+    assert_eq!(map.records(0x10).count(), 1);
+    assert_eq!(map.get(main, &0).unwrap(), Some(vec![7]));
+    assert_eq!(map.get(main, &9_999).unwrap(), Some(vec![9]));
+
+    map.close().unwrap();
+    let mut reopened = VerMap::<u32, Vec<u8>>::from_meta_verified(id).unwrap();
+    assert_eq!(reopened.verify_and_gc().unwrap().live_objects, 1);
 }
 
 #[test]

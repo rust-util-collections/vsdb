@@ -114,6 +114,8 @@ impl PersistentBTree {
         for &id in &staged {
             batch.remove(row(STAGE, id));
         }
+        #[cfg(test)]
+        let injected_failure = crate::versioned::test::take_staged_cleanup_failure();
         if start < end {
             self.runtime.page_cache.remove_serial_range(start, end);
             for (class, class_end) in [
@@ -130,6 +132,13 @@ impl PersistentBTree {
                     batch.delete_range(&lo, class_end);
                 }
             }
+        }
+        #[cfg(test)]
+        if injected_failure {
+            // Simulate a cleanup batch that failed before applying: the
+            // object and marker rows above remain durable.
+            self.defer_ambiguous_staged(staged, start, end);
+            return;
         }
         if batch.commit().is_err() {
             self.defer_ambiguous_staged(staged, start, end);
@@ -157,22 +166,13 @@ impl PersistentBTree {
         start: u64,
         end: u64,
     ) {
-        let reader = self.nodes.reader();
-        let view = reader.read_view();
+        // The count map still contains every object allocated by the
+        // abandoned build (with a zero reference count, plus in-build child
+        // edges), so it cannot distinguish live ownership from build-local
+        // pages. Force the next recount to derive ownership from the
+        // published roots before scheduling removals for this range.
         let mut refs = self.runtime.refs.lock();
-        if !refs.poisoned && refs.ready {
-            if let Ok((deferred, dead_internal)) =
-                collect_unowned_staged(&view, &refs.counts, &staged, start, end)
-            {
-                refs.deferred.get_or_insert_with(Vec::new).extend(deferred);
-                drop(refs);
-                for id in dead_internal {
-                    self.runtime.page_cache.remove(id);
-                }
-                return;
-            }
-            refs.poison();
-        }
+        refs.poison();
         refs.ambiguous_staged.push((staged, start, end));
     }
 
