@@ -480,6 +480,23 @@ fn guard_created_while_unwinding_still_writes() {
 }
 
 #[test]
+fn guard_outliving_caught_panic_writes_back() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut map = MapxRaw::new();
+    map.insert([1], b"one");
+
+    let mut guard = map.get_mut([1]).unwrap();
+    *guard = b"after-catch".to_vec();
+    let r = catch_unwind(AssertUnwindSafe(|| panic!("caught before guard drop")));
+    assert!(r.is_err());
+    // The unwind finished before the guard dropped, so the guard cannot
+    // observe the caught panic and keeps the edit.
+    drop(guard);
+    assert_eq!(map.get([1]).as_deref(), Some(b"after-catch".as_slice()));
+}
+
+#[test]
 fn guards_retain_iterator_lifetime_and_skip_clean_writes() {
     use crate::basic::mapx_raw::Entry;
 

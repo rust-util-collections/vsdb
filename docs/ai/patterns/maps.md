@@ -9,10 +9,12 @@
   A `ValueGuard` writes back a vacant insertion or a value accessed through
   `DerefMut`. Debug builds diagnose interior mutations through a shared
   dereference.
-- Trace `UnwindMark::interrupted()` when a guard drops. An unwind that
-  started while the guard was live discards interrupted edits. A guard
-  created inside an already-unwinding destructor retains its normal
-  write-back behavior. [Guard implementation](../../../strata/src/common/guard.rs)
+- Trace `UnwindMark::interrupted()` when a guard drops. A panic that began
+  after the guard was created and is still unwinding at its drop discards
+  the edit. A guard created inside an already-unwinding destructor retains
+  its normal write-back behavior, and a panic the caller caught while the
+  guard lived cannot be observed, so its later drop writes back.
+  [Guard implementation](../../../strata/src/common/guard.rs)
 
 ## Key and value encoding
 

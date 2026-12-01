@@ -190,6 +190,41 @@ fn get_mut_discards_edit_interrupted_by_panic() {
 }
 
 #[test]
+fn get_mut_outliving_caught_panic_writes_back() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut o = Orphan::new(vec![1u8, 2, 3]);
+    let mut g = o.get_mut();
+    g.push(4);
+    let r = catch_unwind(AssertUnwindSafe(|| panic!("caught before guard drop")));
+    assert!(r.is_err());
+    // The unwind finished before the guard dropped, so the guard cannot
+    // observe the caught panic and keeps the edit.
+    drop(g);
+    assert_eq!(o.get_value(), vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn get_mut_created_while_unwinding_still_writes() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct EditOnDrop<'a>(&'a mut Orphan<Vec<u8>>);
+    impl Drop for EditOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.get_mut().push(4);
+        }
+    }
+
+    let mut o = Orphan::new(vec![1u8, 2, 3]);
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let _cleanup = EditOnDrop(&mut o);
+        panic!("unwind through a cleanup guard");
+    }));
+    assert!(r.is_err());
+    assert_eq!(o.get_value(), vec![1, 2, 3, 4]);
+}
+
+#[test]
 fn unchanged_guard_preserves_non_idempotent_encoding() {
     use std::sync::atomic::{AtomicU32, Ordering};
 

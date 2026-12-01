@@ -28,10 +28,13 @@ const PREFIX_FRAME_MAGIC: &[u8; 8] = b"VSTYPE04";
 /// Whether the thread was already unwinding when a write-back guard was
 /// created.
 ///
-/// A panic that begins while a guard is alive means its buffered edit may
-/// be half-done: the guard discards it instead of persisting it (which also
-/// avoids encoding user values, or a second panic, while unwinding). A guard
-/// created during unwinding — e.g. inside a `Drop` — writes normally.
+/// A guard whose drop runs while a panic that began after its creation is
+/// still unwinding discards its buffered edit instead of persisting it
+/// (which also avoids encoding user values, or a second panic, while
+/// unwinding). A guard created during unwinding — e.g. inside a `Drop` —
+/// writes normally. A panic the caller catches while the guard remains
+/// alive cannot be observed by the guard, which writes back on its later
+/// drop.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UnwindMark(bool);
 
@@ -41,7 +44,10 @@ impl UnwindMark {
         Self(thread::panicking())
     }
 
-    /// True when a panic began after this mark was taken.
+    /// True when the thread was not panicking when this mark was taken and a
+    /// panic is still unwinding now. A panic caught by the caller stops
+    /// counting once its unwind has finished, and a mark taken during
+    /// unwinding never reports an interruption.
     #[inline(always)]
     pub(crate) fn interrupted(self) -> bool {
         !self.0 && thread::panicking()
