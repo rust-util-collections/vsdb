@@ -28,8 +28,8 @@ fn main() {
                 b.wait(); // Signal that this worker has finished.
             }));
         }
-        barrier.wait(); // Release the workers together.
         let start_pure = Instant::now();
+        barrier.wait(); // Release the workers together.
         barrier.wait(); // Wait for every worker to finish.
         let time_pure = start_pure.elapsed();
 

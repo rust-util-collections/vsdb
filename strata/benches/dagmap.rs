@@ -1,5 +1,7 @@
 //! Time structural operations after initializing each graph. A background
 //! writer uses an unrelated prefix in the same namespace.
+#[path = "../../tools/dev/legacy_budget.rs"]
+mod legacy_budget;
 #[path = "../tests/common/scratch.rs"]
 mod scratch;
 
@@ -68,8 +70,14 @@ fn structural(c: &mut Criterion) {
 }
 criterion_group!(benches, structural);
 fn main() {
+    // Isolate from $HOME/.vsdb before the first engine touch and keep the
+    // legacy dynamic sizing used by the other benchmark targets.
     let dir = scratch::database_dir();
-    vsdb::vsdb_configure(vsdb::VsdbOptions::new(dir)).unwrap();
+    let mut opts = vsdb::VsdbOptions::new(dir);
+    if let Some(mb) = legacy_budget::budget_mb() {
+        opts = opts.with_mem_budget_mb(mb);
+    }
+    vsdb::vsdb_configure(opts).unwrap();
     benches();
     Criterion::default().configure_from_args().final_summary();
 }
