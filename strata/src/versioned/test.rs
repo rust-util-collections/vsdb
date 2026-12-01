@@ -6525,6 +6525,44 @@ fn branch_point_lookups_reject_corrupt_pages_blobs_and_cycles_without_caching() 
 }
 
 #[test]
+fn fallible_lookups_validate_internal_pages_admitted_by_infallible_reads() {
+    use crate::basic::persistent_btree::{Node, object_key};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut map = VerMap::<u32, u32>::new();
+    let main = map.main_branch();
+    for k in 0..400u32 {
+        map.insert(main, &k, &k).unwrap();
+    }
+    let root = map.get_branch(main).unwrap().dirty_root;
+    let Node::Internal { keys, mut children } = map.tree.node(root) else {
+        panic!("expected an internal root");
+    };
+    // Corrupt a child the lookup for key 7 never routes through: a child
+    // serial must be smaller than its parent, but this one names the root.
+    *children.last_mut().expect("internal root has children") = root;
+    let corrupt = Node::Internal { keys, children }.encode();
+    let key = object_key(root);
+
+    let mut cold = map.clone();
+    cold.tree.nodes.insert(key, corrupt.clone());
+    assert!(matches!(cold.get(main, &7), Err(VsdbError::Corrupt { .. })));
+
+    let mut primed = map.clone();
+    primed.tree.nodes.insert(key, corrupt);
+    // An infallible snapshot read must not admit an unvalidated page into
+    // the shared cache used by fallible branch lookups.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let snapshot = primed.snapshot(main).unwrap();
+        let _ = snapshot.get(&7);
+    }));
+    assert!(
+        matches!(primed.get(main, &7), Err(VsdbError::Corrupt { .. })),
+        "fallible lookup accepted a page admitted by an infallible read"
+    );
+}
+
+#[test]
 fn active_history_publication_bypasses_stale_cached_branch_heads() {
     let mut writer = VerMap::<u32, u32>::new();
     let main = writer.main_branch();

@@ -752,6 +752,15 @@ fn try_read_object(nodes: &MapxRawReader, id: NodeId) -> Result<Vec<u8>> {
         .ok_or_else(|| missing_object(id))
 }
 
+/// Validate an internal page before it may enter `InternalPageCache`.
+///
+/// Fallible lookups trust a cache hit to be a validated page: they check the
+/// class and the routed child but not every child serial. Only pages that
+/// passed the full committed-page checks may be cached.
+fn validate_cached_internal(id: NodeId, raw: &[u8]) -> Result<()> {
+    NodeView::open(raw).and_then(|page| page.check_id(id))
+}
+
 fn try_read_cached_reader_arc(
     runtime: &TreeRuntime,
     nodes: &MapxRawReader,
@@ -766,6 +775,7 @@ fn try_read_cached_reader_arc(
     let raw: Arc<[u8]> = nodes
         .try_get_with(object_key(id), |bytes| Ok(Arc::from(bytes)))?
         .ok_or_else(|| missing_object(id))?;
+    validate_cached_internal(id, &raw)?;
     runtime.page_cache.insert(id, Arc::clone(&raw));
     Ok(raw)
 }
@@ -785,6 +795,8 @@ pub(crate) fn read_cached_reader_arc(
         .get(object_key(id))
         .unwrap_or_else(|| panic!("PersistentBTree: missing object {id}"))
         .into();
+    validate_cached_internal(id, &raw)
+        .expect("PersistentBTree: invalid cached internal page");
     runtime.page_cache.insert(id, Arc::clone(&raw));
     raw
 }
@@ -1294,6 +1306,7 @@ impl PersistentBTree {
             .try_get_with(object_key(id), |bytes| {
                 if id & CLASS_MASK == 0 {
                     let raw = Arc::from(bytes);
+                    validate_cached_internal(id, &raw)?;
                     self.runtime.page_cache.insert(id, Arc::clone(&raw));
                     Ok(PageBytes::Shared(raw))
                 } else {
