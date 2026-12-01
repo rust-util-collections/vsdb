@@ -1116,6 +1116,57 @@ fn ancestor_prune_resumes_an_unmarked_prune_left_by_earlier_releases() {
 }
 
 #[test]
+fn ancestor_prune_keeps_children_added_after_an_unmarked_interruption() {
+    let (root, mut mid, mut head) = build_prune_fixture();
+    let mut survivor = DagMapRaw::new(Some(&mut head));
+    survivor.insert("survivor", "value");
+    {
+        // Earlier releases published the fold and each reparented child
+        // before writing any clearing marker.
+        let (line, mut genesis) = head.open(head.id()).unwrap().mainline().unwrap();
+        DagMapRaw::fold(&line, &mut genesis).unwrap();
+        line[0].reparent(&mut genesis).unwrap();
+    }
+    // The selected node is still live, so the application may add a child to
+    // it before finishing the interrupted prune.
+    let mut late = DagMapRaw::new(Some(&mut mid));
+    late.insert(b"late", b"kept");
+
+    let recovered = mid.open(mid.id()).unwrap().prune().unwrap();
+    assert_eq!(recovered.id(), root.id());
+    assert!(
+        !late.is_dead(),
+        "the selected head's live child was destroyed"
+    );
+    assert_eq!(late.get(b"late").as_deref(), Some(b"kept".as_slice()));
+    assert!(recovered.child_id(&late).is_some());
+    assert!(recovered.child_id(&survivor).is_some());
+    assert_merged_view(&recovered);
+}
+
+#[test]
+fn ancestor_prune_recovers_a_registered_child_with_its_old_owner() {
+    let (root, mid, mut head) = build_prune_fixture();
+    let survivor = DagMapRaw::new(Some(&mut head));
+    let (line, mut genesis) = head.open(head.id()).unwrap().mainline().unwrap();
+    // An earlier release folded the line and registered an edge on genesis
+    // before updating the child's owner. Stop between those writes.
+    DagMapRaw::fold(&line, &mut genesis).unwrap();
+    let edge = genesis
+        .register(genesis.meta().unwrap(), survivor.id())
+        .unwrap();
+    genesis.namespace().try_sync_wal().unwrap();
+    assert!(genesis.child_id(&survivor).is_none());
+
+    let recovered = mid.prune().unwrap();
+    assert_eq!(recovered.id(), root.id());
+    assert_merged_view(&recovered);
+    assert_merged_view(&survivor);
+    assert_eq!(recovered.child_id(&survivor), Some(token(edge)));
+    assert!(head.is_dead());
+}
+
+#[test]
 fn partial_markers_and_intermediate_destroy_preserve_merged_state_and_retry() {
     // Case 1: interrupted mark pass left `head` in State::Clearing while `mid`
     // remained State::Child. Calling `mid.prune()` must finish clearing `[mid, head]`

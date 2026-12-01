@@ -846,9 +846,9 @@ impl DagMapRaw {
     }
     // Looks below a live prune entry for the state an interrupted prune by
     // an earlier release left: a marked descendant, or a live descendant
-    // whose children were already moved to the root. The walk uses an
-    // explicit stack because a head can own an arbitrarily deep chain.
-    fn inspect_below_head(line: &[Self], genesis: u64) -> Result<BelowHead> {
+    // whose children were already registered on or moved to the root. The walk
+    // uses an explicit stack because a head can own an arbitrarily deep chain.
+    fn inspect_below_head(line: &[Self], root: &Self) -> Result<BelowHead> {
         struct Frame {
             // `None` stands for the head, which stays in `line`.
             node: Option<DagMapRaw>,
@@ -857,6 +857,9 @@ impl DagMapRaw {
             marked: bool,
         }
 
+        let genesis = root.id();
+        let root_links: HashSet<_> =
+            root.try_links()?.into_iter().map(|(_, id)| id).collect();
         let mut seen: HashSet<_> = line.iter().map(Self::id).collect();
         let head_live = line[0].meta()?.state.live();
         let mut stack = vec![Frame {
@@ -887,6 +890,19 @@ impl DagMapRaw {
                     continue;
                 };
                 let state = child.meta()?.state;
+                // An earlier release that registered the child on the root
+                // before updating the child's owner left the child live under
+                // its old parent while already linked from the root.
+                if frame.node.is_some()
+                    && frame.live
+                    && state.live()
+                    && root_links.contains(&id)
+                {
+                    let node = stack.pop().and_then(|frame| frame.node);
+                    return Ok(BelowHead::Interrupted(
+                        node.expect("descendant frames own their node"),
+                    ));
+                }
                 let marked =
                     matches!(state, State::Clearing { genesis: g, .. } if g == genesis);
                 let links = child.try_links()?.into_iter();
@@ -949,30 +965,52 @@ impl DagMapRaw {
     /// fence.
     ///
     /// An error consumes this handle. To finish an interrupted prune, prune
-    /// the original head again from a saved or serialized handle.
+    /// the original head again from a saved or serialized handle. Finishing a
+    /// line started by an earlier release keeps live children of the node the
+    /// caller selected and of the consumed segment, reparenting them to the
+    /// root; only ancestors above the selected node have their side branches
+    /// removed by the resumed call.
     pub fn prune(self) -> Result<Self> {
+        self.prune_inner(None)
+    }
+
+    /// `recover_above` names the node the caller selected when this call is
+    /// finishing an interrupted line left by an earlier release. Nodes at or
+    /// below it are part of the consumed segment, so their live children are
+    /// reparented instead of being removed as ancestor side branches.
+    fn prune_inner(self, recover_above: Option<u64>) -> Result<Self> {
         ensure_writable(&self.namespace(), "DAG pruning")?;
+        let selected = self.id();
         let (mut line, mut root) = self.mainline()?;
         if !line.is_empty() {
             let head_live = line[0].meta()?.state.live();
             let needs_fold = head_live || Self::any_live(&line)?;
             if needs_fold {
-                match Self::inspect_below_head(&line, root.id())? {
+                match Self::inspect_below_head(&line, &root)? {
                     // Finish the interrupted line from its own head.
-                    BelowHead::Marked(head) | BelowHead::Interrupted(head) => {
-                        return head.prune();
+                    BelowHead::Marked(head) => return head.prune_inner(recover_above),
+                    BelowHead::Interrupted(head) => {
+                        return head
+                            .prune_inner(Some(recover_above.unwrap_or(selected)));
                     }
                     BelowHead::Clean => {}
                 }
             }
             if head_live {
+                let skip = recover_above
+                    .and_then(|id| line.iter().position(|node| node.id() == id))
+                    .unwrap_or(0);
                 let (head, ancestors) = line.split_first_mut().unwrap();
                 let head_links = head.try_links()?;
                 let protected: HashSet<_> = std::iter::once(head.id())
                     .chain(ancestors.iter().map(Self::id))
                     .chain(head_links.into_iter().map(|(_, id)| id))
                     .collect();
-                for node in ancestors.iter_mut().chain(std::iter::once(&mut root)) {
+                for node in ancestors
+                    .iter_mut()
+                    .skip(skip)
+                    .chain(std::iter::once(&mut root))
+                {
                     let doomed = node
                         .try_links()?
                         .into_iter()
