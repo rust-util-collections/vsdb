@@ -421,7 +421,14 @@ fn namespace_lifecycle() {
     let d = expect_refused(Namespace::default_ns().close());
     assert_eq!(d.id(), DEFAULT_NS_ID);
 
-    assert!(!dir.join("__SYSTEM__/__namespace_state__").exists());
+    // Both destroyed namespaces left no registry entry behind.
+    let registered: Vec<_> = Namespace::list()
+        .unwrap()
+        .into_iter()
+        .map(|info| info.id)
+        .collect();
+    assert!(!registered.contains(&tid));
+    assert!(!registered.contains(&cid));
 
     // ---- relocate refuses an unpopulated target ----
     // (write → close → relocate-to-empty-dir must FAIL: repointing the

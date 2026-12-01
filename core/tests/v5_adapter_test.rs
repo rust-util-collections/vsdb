@@ -210,13 +210,16 @@ fn acknowledged_native_fence_survives_kill_and_wrong_last_shard_leaves_source_in
             .env("VSDB_V5_ADAPTER_ROOT", root);
         cmd
     }
-    fn inventory(dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    // Directories participate in the comparison: a rejected open must not
+    // create, remove, or replace an empty directory either.
+    fn inventory(dir: &Path, entries: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
         for item in fs::read_dir(dir).unwrap() {
             let path = item.unwrap().path();
             if path.is_dir() {
-                inventory(&path, files);
+                entries.insert(path.clone(), None);
+                inventory(&path, entries);
             } else {
-                files.insert(path.clone(), fs::read(path).unwrap());
+                entries.insert(path.clone(), Some(fs::read(path).unwrap()));
             }
         }
     }
