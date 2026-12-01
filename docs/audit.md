@@ -11,6 +11,13 @@
 
 ## Open
 
+### [LOW] docs: the changelog preamble still names the official latest stable toolchain
+
+- **Where**: `CHANGELOG.md` (paragraph above the release sections)
+- **What**: The live preamble says current development uses the official latest stable Rust, while the [toolchain policy](ai/compatibility-policy.md#rust-toolchain) says to use the host's installed toolchain as-is and never check for or update to a newer release. A contributor reading the changelog can select or update a toolchain the policy forbids.
+- **Why**: The policy change updated `AGENTS.md`, `docs/ai/`, the CI workflow and the evaluation drivers but left this current-policy sentence untouched. The release-file ownership rule keeps the sentence out of ordinary units.
+- **Suggested fix**: Reword the preamble to "the host's installed Rust toolchain" in the release commit that next touches `CHANGELOG.md`; no code or persisted-format change.
+
 ## Won't Fix
 
 ### [MEDIUM] dagmap: an unmarked fold left by earlier releases without children is undetectable
@@ -46,3 +53,11 @@
 - **Where**: `core/benches/units/batch_write.rs`, `strata/benches/versioned.rs`, `strata/benches/units/concurrent.rs`, `strata/benches/slotdex.rs`, `strata/benches/trie_bench.rs`, `strata/benches/vecdex.rs`
 - **What**: Several timed closures build fixtures (fresh maps, prepopulation, rollback/discard state) or reuse a map that grows across thread-count runs; `gc_bench` measures an already-cleaned graph after warmup. The VecDex insert benches time `clear()`, and `bench_insert` also times vector generation. Fresh collections are also never wiped, so storage grows during a run.
 - **Reason**: These affect benchmark interpretation and disk usage, not library correctness or durability. Fixing them is a benchmark-tooling overhaul (Criterion `iter_batched` fixtures, per-sample state reset, and bench-owned directory cleanup) that should be validated separately from this correctness pass; the numbers remain comparable within a single run only with that caveat.
+
+---
+
+### [LOW] evaluations: the stock geometry probe prints shared-cache capacities without asserting them
+
+- **Where**: `docs/evaluations/v18-tree-v5/stock/geometry.rs` (`main`)
+- **What**: The stock tree report says the probe confirmed 16 shards, a 16 MiB shard write buffer, four immutable generations and 268,435,456 bytes for each shared cache store. The probe asserts only the first three; the segmented and overflow capacities are printed, so a capacity change still exits successfully.
+- **Reason**: The probe's printed geometry is recorded in `stock/host.json` under `final_observed_geometry`, and that receipt carries the probe's SHA-256. Adding assertions would change the recorded probe identity and invalidate the historical evidence it documents. The probe is a reproduction aid for a named revision, not a live workspace gate.

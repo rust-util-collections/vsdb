@@ -2018,6 +2018,11 @@ impl Clone for PersistentBTree {
 
 impl PersistentBTree {
     /// Deep-copies this node pool into a fresh prefix in `ns`.
+    ///
+    /// Serialize writers through aliases of this node pool for the duration
+    /// of the copy: the engine row snapshot and the shared reference state
+    /// are captured at different times, so a concurrent mutation can make
+    /// the copy disagree with either source state.
     pub fn clone_in(&self, ns: &crate::common::Namespace) -> Result<Self> {
         debug_assert!(
             self.pending.is_empty(),
