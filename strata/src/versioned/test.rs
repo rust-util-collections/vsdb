@@ -1847,6 +1847,20 @@ fn has_uncommitted_invalid_branch() {
     assert!(m.has_uncommitted(BranchId::from_raw(999)).is_err());
 }
 
+#[test]
+fn has_uncommitted_reports_a_missing_working_root_page() {
+    use crate::basic::persistent_btree::object_key;
+
+    let mut map = VerMap::<u64, u64>::new();
+    let branch = map.main_branch();
+    map.insert(branch, &1, &7).unwrap();
+    let head = map.get_branch(branch).unwrap();
+    map.tree.nodes.remove(object_key(head.dirty_root));
+
+    let error = map.has_uncommitted(branch).unwrap_err();
+    assert!(matches!(error, VsdbError::Corrupt { .. }), "{error:?}");
+}
+
 // --- range ---
 
 #[test]

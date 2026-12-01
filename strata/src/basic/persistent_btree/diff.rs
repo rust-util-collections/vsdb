@@ -75,7 +75,14 @@ impl PersistentBTree {
     /// Shared roots compare in constant time. Stop at the first changed entry.
     pub(crate) fn differs(&self, old: NodeId, new: NodeId) -> Result<bool> {
         if old == EMPTY_ROOT || new == EMPTY_ROOT {
-            return Ok(old != new);
+            if old == new {
+                return Ok(false);
+            }
+            // The populated side must still be readable. Without this walk an
+            // unreadable or malformed working root would be reported as an
+            // ordinary uncommitted difference instead of a storage error.
+            self.height(if old == EMPTY_ROOT { new } else { old })?;
+            return Ok(true);
         }
         Ok(self.owned_diff(old, new)?.try_next()?.is_some())
     }
