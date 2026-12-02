@@ -232,7 +232,12 @@ impl Mapx {
         let mut id = self.prefix.load(Ordering::Relaxed);
         if id == 0 {
             id = self.ns.engine().alloc_prefix()?;
-            debug_assert!(self.ns.engine().iter(id.to_le_bytes()).next().is_none());
+            #[cfg(debug_assertions)]
+            if let Ok(mut iter) = self.ns.engine().try_range(id.to_le_bytes(), ..)
+                && let Ok(row) = iter.try_step_next()
+            {
+                assert!(row.is_none(), "allocated prefix {id} is not empty");
+            }
             self.prefix.store(id, Ordering::Release);
         }
         Ok(id)

@@ -415,3 +415,133 @@ fn shard_preflight_classifies_corrupt_anchors_and_io_permissions() {
     reopened.close().unwrap();
     Namespace::destroy(id).unwrap();
 }
+
+#[test]
+fn deferred_prefix_fallible_apis_do_not_panic_on_fail_stopped_shard() {
+    use std::{
+        fs,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    common::setup();
+    let ns = Namespace::create_with(NamespaceOpts {
+        shards: 1,
+        mem_budget_mb: Some(8),
+        ..Default::default()
+    })
+    .unwrap();
+    let ns_id = ns.id();
+    let shard0 = ns.path().join("mmdb/shard_00");
+
+    // Block the next WAL filenames with directories so WAL rotation fails and
+    // latches MMDB's fail-stop background error on shard_00.
+    let max_wal = fs::read_dir(&shard0)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            name.strip_suffix(".wal")?.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap_or(0);
+    let mut blockers = Vec::new();
+    for num in (max_wal + 1)..=(max_wal + 16) {
+        let dir = shard0.join(format!("{num:06}.wal"));
+        fs::create_dir(&dir).unwrap();
+        blockers.push(dir);
+    }
+
+    // Write at least one entry into shard_00, then force a memtable flush/WAL
+    // rotation so MMDB hits the blocked WAL path and latches a Background error.
+    let mut trigger = MapxRaw::new_in(&ns);
+    {
+        let mut batch = trigger.batch();
+        batch.insert(b"seed", b"value");
+        batch.commit().unwrap();
+    }
+    let flush_res = catch_unwind(AssertUnwindSafe(|| ns.flush()));
+    assert!(
+        flush_res.is_err(),
+        "expected WAL-rotation flush failure to fail-stop shard_00"
+    );
+
+    let assert_bg = |label: &str, err: VsdbError| {
+        assert!(
+            matches!(
+                err,
+                VsdbError::Storage {
+                    kind: StorageErrorKind::Background,
+                    ..
+                }
+            ),
+            "{label}: expected Storage(Background), got {err:?}"
+        );
+    };
+
+    // Exercise every fallible public MapxRaw API on its own fresh
+    // deferred-prefix handle (`prefix == 0`) so each enters `assign_prefix`.
+    {
+        let m = MapxRaw::new_in(&ns);
+        assert_bg("try_contains_key", m.try_contains_key(b"k").unwrap_err());
+    }
+    {
+        let m = MapxRaw::new_in(&ns);
+        assert_bg(
+            "try_get_with",
+            m.try_get_with(b"k", |v| Ok(v.to_vec())).unwrap_err(),
+        );
+    }
+    {
+        let m = MapxRaw::new_in(&ns);
+        assert_bg("try_range", m.try_range(..).unwrap_err());
+    }
+    {
+        let mut m = MapxRaw::new_in(&ns);
+        assert_bg("try_value_mut", m.try_value_mut(b"k").unwrap_err());
+    }
+    {
+        let mut m = MapxRaw::new_in(&ns);
+        assert_bg("update", m.update(b"k", |_| ()).unwrap_err());
+    }
+    {
+        let mut m = MapxRaw::new_in(&ns);
+        let mut batch = m.batch();
+        batch.insert(b"k", b"v");
+        assert_bg("batch().commit()", batch.commit().unwrap_err());
+    }
+    {
+        let mut m = MapxRaw::new_in(&ns);
+        let mut batch = m.batch_wiped();
+        batch.insert(b"k", b"v");
+        assert_bg("batch_wiped().commit()", batch.commit().unwrap_err());
+    }
+    {
+        let m = MapxRaw::new_in(&ns);
+        let id = m.try_instance_id().expect("try_instance_id should succeed");
+        assert_eq!(id.ns, Some(ns_id));
+    }
+    {
+        let m = MapxRaw::new_in(&ns);
+        let id = m.save_meta().expect("save_meta should succeed");
+        assert_eq!(id.ns, Some(ns_id));
+    }
+
+    // Fail-stop-aware teardown: drop all owning handles, close namespace
+    // accepting the expected Background teardown error, remove blockers, destroy.
+    drop(trigger);
+    match ns.close() {
+        Err((
+            None,
+            VsdbError::Storage {
+                kind: StorageErrorKind::Background,
+                ..
+            },
+        )) => {}
+        other => {
+            panic!("expected Err((None, Storage(Background))) on close, got {other:?}")
+        }
+    }
+    for dir in &blockers {
+        fs::remove_dir(dir).unwrap();
+    }
+    Namespace::destroy(ns_id).unwrap();
+}
