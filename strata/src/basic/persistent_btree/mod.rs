@@ -497,6 +497,65 @@ impl RefState {
             keys
         }
     }
+
+    /// Drops any queued `[0x05]` `RETIRED` removal whose root is currently
+    /// pinned or tracked as a live zombie so a later flush or publication
+    /// cannot erase a recovery anchor while a snapshot holds that root.
+    ///
+    /// A root that is pinned without being tracked as a zombie — its removal
+    /// was queued while unpinned and a reader leased it afterwards — becomes a
+    /// zombie here, so the later [`Self::unpin`] re-queues the anchor removal
+    /// instead of stranding the anchor on disk.
+    pub(super) fn retain_unpinned_deferred(&mut self) {
+        let Some(deferred) = self.deferred.as_mut() else {
+            return;
+        };
+        let zombies = &self.zombies;
+        let pins = &self.pins;
+        let mut newly_zombied = Vec::new();
+        deferred.retain(|key| {
+            if key.first() != Some(&RETIRED) {
+                return true;
+            }
+            let Ok(id) = record_id(key) else {
+                return true;
+            };
+            if zombies.contains(&id) {
+                return false;
+            }
+            if pins.contains_key(&id) {
+                newly_zombied.push(id);
+                return false;
+            }
+            true
+        });
+        for id in newly_zombied {
+            self.zombies.insert(id);
+        }
+    }
+
+    pub(super) fn mark_zombie(&mut self, id: NodeId) {
+        self.zombies.insert(id);
+        self.retain_unpinned_deferred();
+    }
+
+    pub(super) fn replace_zombies(&mut self, zombies: HashSet<NodeId>) {
+        self.zombies = zombies;
+        self.retain_unpinned_deferred();
+    }
+
+    pub(super) fn drain_deferred(&mut self) -> Vec<Vec<u8>> {
+        self.retain_unpinned_deferred();
+        self.deferred
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn restore_deferred(&mut self, keys: impl IntoIterator<Item = Vec<u8>>) {
+        self.deferred.get_or_insert_with(Vec::new).extend(keys);
+        self.retain_unpinned_deferred();
+    }
 }
 
 /// Retains an immutable root independently of the source handle.
@@ -1921,7 +1980,7 @@ impl PersistentBTree {
         );
 
         if self.stage.is_some() {
-            refs.zombies = new_zombies;
+            refs.replace_zombies(new_zombies);
         }
         refs.ambiguous_staged.clear();
         refs.install(new_refs);

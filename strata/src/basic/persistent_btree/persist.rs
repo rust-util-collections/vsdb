@@ -253,14 +253,7 @@ impl PersistentBTree {
         for &id in acquire {
             self.acquire_node(id);
         }
-        let mut dead = self
-            .runtime
-            .refs
-            .lock()
-            .deferred
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default();
+        let mut dead = self.runtime.refs.lock().drain_deferred();
         let previously_dead = dead.len();
         let mut dead_internal = Vec::new();
         // With a unique runtime, no reader can capture the prior head, so
@@ -309,9 +302,7 @@ impl PersistentBTree {
             {
                 let mut refs = self.runtime.refs.lock();
                 refs.poison();
-                refs.deferred
-                    .get_or_insert_with(Vec::new)
-                    .extend(dead.into_iter().take(previously_dead));
+                refs.restore_deferred(dead.into_iter().take(previously_dead));
             }
             drop(_publication);
             let ambiguous = submitted
@@ -364,13 +355,14 @@ impl PersistentBTree {
                         deferred.push(object_key(dead_id).to_vec());
                     }
                     if refs.pins.contains_key(&id) {
-                        refs.zombies.insert(id);
+                        refs.mark_zombie(id);
                     } else {
                         refs.deferred
                             .get_or_insert_with(Vec::new)
                             .push(row(RETIRED, id).to_vec());
                     }
                 }
+                refs.retain_unpinned_deferred();
             }
         }
         for id in dead_internal {
@@ -517,26 +509,14 @@ impl PersistentBTree {
 
 impl PersistentBTree {
     pub(crate) fn flush_refs(&mut self, key: &[u8], bytes: Vec<u8>) -> Result<()> {
-        let dead = self
-            .runtime
-            .refs
-            .lock()
-            .deferred
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default();
+        let dead = self.runtime.refs.lock().drain_deferred();
         let mut batch = self.nodes.batch();
         for key in &dead {
             batch.remove(key);
         }
         batch.insert(key, bytes);
         if let Err(error) = batch.commit_sync() {
-            self.runtime
-                .refs
-                .lock()
-                .deferred
-                .get_or_insert_with(Vec::new)
-                .extend(dead);
+            self.runtime.refs.lock().restore_deferred(dead);
             return Err(error);
         }
         Ok(())
@@ -734,13 +714,13 @@ impl TreeRuntime {
             dead_internal.extend(internal);
         }
 
-        refs.zombies = new_zombies;
         refs.ambiguous_staged.clear();
         if !extra_deferred.is_empty() {
             refs.deferred
                 .get_or_insert_with(Vec::new)
                 .extend(extra_deferred);
         }
+        refs.replace_zombies(new_zombies);
         refs.install(counts);
         drop(refs);
         for id in dead_internal {

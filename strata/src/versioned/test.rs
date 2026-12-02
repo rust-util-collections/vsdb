@@ -6906,3 +6906,240 @@ fn tampered_refs_checkpoint_child_counts_fall_back_to_full_recount() {
         assert_eq!(reopened.get(main, &1).unwrap(), Some(vec![0xabu8; 2048]));
     }
 }
+
+#[test]
+fn stale_deferred_retired_key_does_not_delete_active_zombie_anchor() {
+    use crate::basic::persistent_btree::object_key;
+    use std::{io, sync::mpsc};
+
+    // Trigger A (concurrent reader during publication, no I/O error):
+    // snap1 unpins R1 during delete_branch publication (queueing RETIRED(R1)
+    // in refs.deferred) and snap2 re-pins R1 before commit_sync finishes.
+    // close() must keep RETIRED(R1) on disk so reopen sweeps R1 and its blob.
+    {
+        let mut map = VerMap::<u32, Vec<u8>>::new();
+        let main = map.main_branch();
+        let feat = map.create_branch("feat", main).unwrap();
+        let blob1 = vec![0xaa; 2048];
+        let blob2 = vec![0xbb; 2048];
+        map.insert(feat, &1, &blob1).unwrap();
+        let c1 = map.commit(feat).unwrap();
+        let r1 = map.get_commit(c1).unwrap().root;
+        let id = map.save_meta().unwrap();
+
+        let reader = map.reader();
+        let snap1 = reader.snapshot(feat).unwrap();
+        map.insert(feat, &2, &blob2).unwrap();
+
+        let hook_reader = reader.clone();
+        let (tx, rx) = mpsc::channel();
+        PUBLICATION_HOOK.set(Some(Box::new(move || {
+            drop(snap1);
+            tx.send(hook_reader.at(c1)?).unwrap();
+            Ok(())
+        })));
+        map.delete_branch(feat).unwrap();
+        let snap2 = rx.try_recv().unwrap();
+
+        map.close().unwrap();
+        assert_eq!(snap2.get(&1), Some(blob1));
+        drop(snap2);
+        drop(reader);
+
+        let reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+        assert!(!reopened.tree.nodes.contains_key(object_key(r1)));
+        assert_eq!(reopened.records(0x12).count(), 0);
+    }
+
+    // Trigger B (single-threaded ambiguous I/O error during delete_branch):
+    // RETIRED(R1) was queued before snap2 pinned R1; publish restores it to
+    // refs.deferred on error, and restore_visible_refs installs R1 in zombies.
+    {
+        let mut map = VerMap::<u32, Vec<u8>>::new();
+        let main = map.main_branch();
+        let feat = map.create_branch("feat", main).unwrap();
+        let blob1 = vec![0xcc; 2048];
+        let blob2 = vec![0xdd; 2048];
+        map.insert(feat, &1, &blob1).unwrap();
+        let c1 = map.commit(feat).unwrap();
+        let r1 = map.get_commit(c1).unwrap().root;
+        let id = map.save_meta().unwrap();
+
+        let reader = map.reader();
+        map.insert(feat, &2, &blob2).unwrap(); // queues RETIRED(R1)
+        let snap = reader.at(c1).unwrap();
+
+        AFTER_PUBLICATION_HOOK.set(Some(Box::new(|| {
+            Err(VsdbError::Io(io::Error::other(
+                "ambiguous sync error after retiring R1",
+            )))
+        })));
+        assert!(matches!(map.delete_branch(feat), Err(VsdbError::Io(_))));
+
+        map.close().unwrap();
+        assert_eq!(snap.get(&1), Some(blob1));
+        drop(snap);
+        drop(reader);
+
+        let reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+        assert!(!reopened.tree.nodes.contains_key(object_key(r1)));
+        assert_eq!(reopened.records(0x12).count(), 0);
+    }
+}
+
+#[test]
+fn stale_deferred_retired_marker_is_not_deleted_while_re_pinned_after_recovery() {
+    use crate::basic::persistent_btree::object_key;
+
+    let mut map = VerMap::<u32, u32>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &10).unwrap();
+    map.commit(main).unwrap();
+
+    let side = map.create_branch("side", main).unwrap();
+    map.insert(side, &2, &20).unwrap();
+    let c_side = map.commit(side).unwrap();
+    let root_r = map.get_commit(c_side).unwrap().root;
+    let retired_r = row(super::store::RETIRED, root_r);
+    let page_r = object_key(root_r);
+
+    // Keep runtime shared so working-root retirement writes a RETIRED anchor.
+    let reader = map.reader();
+    let snap1 = map.snapshot(side).unwrap();
+    map.insert(side, &3, &30).unwrap();
+    // Dropping snap1 unpins root_r and queues row(RETIRED, root_r) in deferred,
+    // while c_side still keeps root_r live.
+    drop(snap1);
+
+    // Re-pin root_r through c_side, then orphan c_side and run verify_and_gc.
+    let snap2 = map.at(c_side).unwrap();
+    let id = map.save_meta().unwrap();
+    let raw_reader = map.tree.nodes.reader();
+    map.tree.nodes.remove(row(HEAD, side.raw()));
+    map.tree.nodes.try_sync_wal().unwrap();
+    map.verify_and_gc().unwrap();
+
+    // Closing while snap2 is alive flushes REFS and drains deferred; it must
+    // keep row(RETIRED, root_r) durable because root_r is still a live zombie.
+    map.close().unwrap();
+    assert!(
+        raw_reader.get(retired_r).is_some(),
+        "close() deleted RETIRED anchor while snap2 still pinned root_r"
+    );
+    assert_eq!(snap2.get(&2), Some(20));
+
+    drop(snap2);
+    drop(reader);
+    drop(raw_reader);
+
+    let reopened = VerMap::<u32, u32>::from_meta(id).unwrap();
+    assert!(
+        !reopened.tree.nodes.contains_key(page_r),
+        "root_r pages permanently leaked across close and reopen"
+    );
+    assert!(!reopened.tree.nodes.contains_key(retired_r));
+    assert_eq!(reopened.get(main, &1).unwrap(), Some(10));
+}
+
+/// A RETIRED anchor whose removal was queued while its root was unpinned
+/// must not be forgotten when a later lease pins that root: dropping the
+/// lease has to requeue the removal so a checkpoint cannot strand the anchor.
+#[test]
+fn re_pinned_retired_anchor_is_reclaimed_after_snapshot_drop() {
+    use std::{env, fs, path::PathBuf, process::Command};
+
+    const PROBE: &str = "VSDB_RETIRED_REPIN_TEST";
+    if let Some(mode) = env::var_os(PROBE) {
+        let root = PathBuf::from(env::var_os("VSDB_BASE_DIR").unwrap());
+        let token = root.join("token");
+        match mode.to_str() {
+            Some("write") => {
+                crate::vsdb_configure(crate::VsdbOptions::new(&root)).unwrap();
+                let mut map = VerMap::<u32, u32>::new();
+                let main = map.main_branch();
+                map.insert(main, &1, &10).unwrap();
+                let c1 = map.commit(main).unwrap();
+                let root_r = map.get_commit(c1).unwrap().root;
+                let retired = row(super::store::RETIRED, root_r);
+
+                // Keep the runtime shared so retiring `root_r` from the
+                // working branch durably writes a `[0x05]` anchor and queues
+                // its removal while the root is unpinned.
+                let reader = map.reader();
+                map.insert(main, &2, &20).unwrap();
+                assert!(map.tree.nodes.contains_key(retired));
+
+                // Lease the retired root through its commit. The publication
+                // and checkpoint that follow must retain the anchor instead of
+                // dropping its removal request without tracking the lease.
+                let snap = map.at(c1).unwrap();
+                assert_eq!(snap.get(&1), Some(10));
+                map.insert(main, &3, &30).unwrap();
+                map.flush().unwrap();
+
+                // Dropping the lease requeues the anchor removal, so the
+                // closing checkpoint drains it before becoming durable.
+                drop(snap);
+                let id = map.save_meta().unwrap();
+                let raw_reader = map.tree.nodes.reader();
+                map.close().unwrap();
+                drop(reader);
+                let view = raw_reader.read_view();
+                let mut anchors = view
+                    .try_range(
+                        [super::store::RETIRED].as_slice()
+                            ..[super::store::RETIRED + 1].as_slice(),
+                    )
+                    .unwrap();
+                let mut remaining = 0;
+                while anchors.try_step_next().unwrap().is_some() {
+                    remaining += 1;
+                }
+                assert_eq!(
+                    remaining, 0,
+                    "close() stranded a RETIRED anchor after its lease dropped"
+                );
+                assert!(
+                    raw_reader.get(super::store::REFS).is_some(),
+                    "close() must write a REFS checkpoint"
+                );
+                fs::write(token, id.to_string()).unwrap();
+            }
+            Some("read") => {
+                crate::vsdb_configure(crate::VsdbOptions::read_only(&root)).unwrap();
+                let id: crate::InstanceId =
+                    fs::read_to_string(token).unwrap().parse().unwrap();
+                let reopened = VerMap::<u32, u32>::from_meta(id).unwrap();
+                assert_eq!(
+                    reopened.records(super::store::RETIRED).count(),
+                    0,
+                    "read-only reopen kept a stranded RETIRED anchor"
+                );
+                assert_eq!(reopened.get(reopened.main_branch(), &1).unwrap(), Some(10));
+            }
+            other => panic!("unexpected probe mode {other:?}"),
+        }
+        return;
+    }
+
+    let root =
+        env::temp_dir().join(format!("vsdb-retired-repin-{}", rand::random::<u128>()));
+    for mode in ["write", "read"] {
+        let out = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "versioned::test::re_pinned_retired_anchor_is_reclaimed_after_snapshot_drop",
+            ])
+            .env(PROBE, mode)
+            .env("VSDB_BASE_DIR", &root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{mode} child failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
