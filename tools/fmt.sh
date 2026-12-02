@@ -1,58 +1,43 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
 #################################################
 #### Ensure we are in the right path. ###########
 #################################################
-if [[ 0 -eq $(echo $0 | grep -c '^/') ]]; then
-    # relative path
-    EXEC_PATH=$(dirname "`pwd`/$0")
-else
-    # absolute path
-    EXEC_PATH=$(dirname "$0")
-fi
-
-EXEC_PATH=$(echo ${EXEC_PATH} | sed 's@/\./@/@g' | sed 's@/\.*$@@')
-cd $EXEC_PATH || exit 1
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+cd -- "$SCRIPT_DIR"
 #################################################
 
-export LC_ALL=en_US.UTF-8 # perl
-export LANGUAGE=en_US.UTF-8 # perl
+export LC_ALL="${LC_ALL:-C.UTF-8}"
 
-for file in $(find .. -path "../target" -a -prune \
-    -a -type f \
-    -o -name "*.c" \
-    -o -name "*.h" \
-    -o -name "*.sh" \
-    -o -name "*.toml" \
-    -o -name "*.json" \
-    -o -name "*.md" \
-    -o -name "rc.local" \
-    | grep -v "$(basename $0)" \
-    | grep -v '\.git' \
-    | grep -v 'submodules' \
-    | grep -v 'target' \
-    | grep -v '\.tmp' \
-    | grep -v '/debug/' \
-    | grep -v '/release/' \
-    | grep -iv 'Makefile' \
-    | grep -iv 'LICENSE' \
-    | grep -v 'tendermint'); do
-
-    perl -pi -e 's/　/ /g' $file
-    perl -pi -e 's/！/!/g' $file
-    perl -pi -e 's/（/(/g' $file
-    perl -pi -e 's/）/)/g' $file
-
-    perl -pi -e 's/：/: /g' $file
-    perl -pi -e 's/， */, /g' $file
-    perl -pi -e 's/。 */. /g' $file
-    perl -pi -e 's/、 +/、/g' $file
-
-    perl -pi -e 's/, +(\S)/, $1/g' $file
-    perl -pi -e 's/\. +(\S)/. $1/g' $file
-
-    perl -pi -e 's/\t/    /g' $file
-    echo $file | grep -c '\.md$'>/dev/null || perl -pi -e 's/ +$//g' $file
-done
+while IFS= read -r -d '' file; do
+    perl -pi -e '
+        if ($fence) {
+            my $ch = substr($fence, 0, 1);
+            my $len = length($fence);
+            $fence = "" if /^ {0,3}\Q$ch\E{$len,}[ \t]*$/;
+            next;
+        }
+        if (/^ {0,3}(`{3,}|~{3,})/) {
+            $fence = $1;
+            next;
+        }
+        s/　/ /g;
+        s/！/!/g;
+        s/（/(/g;
+        s/）/)/g;
+        s/：/: /g;
+        s/， */, /g;
+        s/。 */. /g;
+        s/、 +/、/g;
+        s/, +(\S)/, $1/g;
+        s/(?<!\.)\. +(\S)/. $1/g;
+        s/\t/    /g;
+    ' -- "$file"
+done < <(
+    find .. \
+        \( -path "../.git" -o -path "../target" -o -path "../docs/evaluations" -o -path "*/.tmp*" \) -prune \
+        -o -type f -name "*.md" -print0
+)
 
 cd .. && cargo fmt
