@@ -1232,7 +1232,19 @@ fn scan_shard_layout(mmdb_dir: &Path, shards: usize) -> Result<ShardScan> {
                     continue;
                 }
 
-                if expected.contains(&name) && e.path().is_dir() {
+                // Follow links like `Path::is_dir`, but preserve a stat error:
+                // a permission or I/O failure is not evidence that the entry is
+                // an unexpected shard, and must not be classified as corruption.
+                let is_expected_dir = if expected.contains(&name) {
+                    match fs::metadata(e.path()) {
+                        Ok(metadata) => metadata.is_dir(),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                        Err(err) => return Err(err.into()),
+                    }
+                } else {
+                    false
+                };
+                if is_expected_dir {
                     present += 1;
                 } else if unexpected.is_none() {
                     unexpected = Some(name);

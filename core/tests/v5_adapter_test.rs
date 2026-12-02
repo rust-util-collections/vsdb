@@ -352,6 +352,7 @@ fn shard_preflight_classifies_corrupt_anchors_and_io_permissions() {
     .unwrap();
     let id = ns.id();
     let shard0 = ns.path().join("mmdb/shard_00");
+    let mmdb = ns.path().join("mmdb");
     ns.close().unwrap();
 
     let current = shard0.join("CURRENT");
@@ -390,6 +391,24 @@ fn shard_preflight_classifies_corrupt_anchors_and_io_permissions() {
             assert!(matches!(err, VsdbError::Io(_)), "got {err:?}");
         }
         fs::set_permissions(&shard0, fs::Permissions::from_mode(orig_mode)).unwrap();
+    }
+
+    // 4. An unsearchable `mmdb` directory (readable but not traversable)
+    // must also report VsdbError::Io. Statting the shard entries inside it
+    // fails with EACCES; that is not an unexpected shard layout.
+    #[cfg(unix)]
+    {
+        let orig_mode = fs::metadata(&mmdb).unwrap().permissions().mode();
+        fs::set_permissions(&mmdb, fs::Permissions::from_mode(0o400)).unwrap();
+        // Restore before asserting so a failure cannot block scratch cleanup.
+        let open_result = fs::symlink_metadata(&shard0)
+            .is_err()
+            .then(|| Namespace::open(id));
+        fs::set_permissions(&mmdb, fs::Permissions::from_mode(orig_mode)).unwrap();
+        if let Some(result) = open_result {
+            let err = result.unwrap_err();
+            assert!(matches!(err, VsdbError::Io(_)), "got {err:?}");
+        }
     }
 
     let reopened = Namespace::open(id).unwrap();
