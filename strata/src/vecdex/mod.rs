@@ -1328,18 +1328,29 @@ where
             return Err(corrupt("VecDex node layer exceeds graph maximum"));
         }
 
-        // Phase 1: Remove edges and collect former neighbors per layer.
+        // Phase 1: Remove edges and collect live former neighbors per layer.
         let mut former_neighbors: Vec<Vec<u64>> =
             Vec::with_capacity(max_layer as usize + 1);
         for l in 0..=max_layer {
             let neighbors = get_neighbors(&*txn, l, node_id)?;
+            let mut live_former = Vec::with_capacity(neighbors.len());
+            let mut seen = HashSet::with_capacity(neighbors.len());
             for &n in &neighbors {
+                if n == node_id || !seen.insert(n) {
+                    continue;
+                }
                 let mut n_list = get_neighbors(&*txn, l, n)?;
+                let orig_len = n_list.len();
                 n_list.retain(|&x| x != node_id);
-                txn.set_neighbors(l, n, &n_list);
+                if n_list.len() != orig_len {
+                    txn.set_neighbors(l, n, &n_list);
+                }
+                if txn.try_contains(&node_key(TAG_VEC, n))? {
+                    live_former.push(n);
+                }
             }
             txn.remove_adjacency(l, node_id);
-            former_neighbors.push(neighbors);
+            former_neighbors.push(live_former);
         }
 
         // Phase 2: Reconnect former neighbors (best-effort).

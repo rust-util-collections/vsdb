@@ -3261,3 +3261,49 @@ fn negative_nan_distances_rank_last_and_ord_s_matches_eq() {
     let ip_hits = ip.search_ef(&[1e38, -1e38], 1, 2).unwrap();
     assert_eq!(ip_hits[0].0, 1);
 }
+
+#[test]
+fn remove_ignores_stale_deleted_and_self_neighbors_during_reconnection() {
+    let cfg = HnswConfig {
+        dim: 1,
+        m: 2,
+        m_max0: 3,
+        ef_construction: 20,
+        ef_search: 20,
+    };
+    for stale in [vec![2, 3, 1], vec![2, 3, 1, 0]] {
+        let mut idx: VecDex<u64, L2> = VecDex::new(cfg.clone()).unwrap();
+        for id in 0..=5u64 {
+            insert_at_layer(&mut idx, id, &[id as f32], 0);
+        }
+        assert!(idx.remove(&1).unwrap());
+
+        // Node 0's adjacency contains live nodes 2 & 3 plus stale deleted ID 1
+        // (and optionally a self-loop 0); nodes 2 & 3 are saturated at m_max0 = 3.
+        idx.store
+            .insert(hnsw::adj_key(0, 0), hnsw::encode_neighbors(&stale));
+        idx.store
+            .insert(hnsw::adj_key(0, 2), hnsw::encode_neighbors(&[0, 4, 5]));
+        idx.store
+            .insert(hnsw::adj_key(0, 3), hnsw::encode_neighbors(&[0, 4, 5]));
+        idx.store
+            .insert(hnsw::adj_key(0, 4), hnsw::encode_neighbors(&[2, 3]));
+        idx.store
+            .insert(hnsw::adj_key(0, 5), hnsw::encode_neighbors(&[2, 3]));
+
+        assert!(idx.remove(&0).unwrap());
+
+        // Neither deleted ID 1 nor removed ID 0 may have an adjacency row created,
+        // neither may appear in any live neighbor's list, and live node 5 must
+        // not be evicted in favor of a dead node.
+        assert!(idx.store.get(hnsw::adj_key(0, 0)).is_none());
+        assert!(idx.store.get(hnsw::adj_key(0, 1)).is_none());
+        for live in [2u64, 3, 4, 5] {
+            let neighbors = hnsw::get_neighbors(&idx.store, 0, live).unwrap();
+            assert!(!neighbors.contains(&0));
+            assert!(!neighbors.contains(&1));
+        }
+        assert!(!hnsw::get_neighbors(&idx.store, 0, 5).unwrap().is_empty());
+        assert_bidirectional(&idx);
+    }
+}
