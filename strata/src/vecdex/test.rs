@@ -1980,7 +1980,12 @@ fn filtered_search_keeps_recall_under_selective_filters() {
     );
 }
 
-fn insert_at_layer(idx: &mut VecDex<u64, L2>, id: u64, vector: &[f32], layer: u8) {
+fn insert_at_layer<D: DistanceMetric<f32>>(
+    idx: &mut VecDex<u64, D>,
+    id: u64,
+    vector: &[f32],
+    layer: u8,
+) {
     let mut txn: Txn<'_, f32> = Txn::new(&idx.store, idx.state(), idx.config.dim);
     txn.put_vec(id, vector);
     txn.rows.put(
@@ -1993,7 +1998,8 @@ fn insert_at_layer(idx: &mut VecDex<u64, L2>, id: u64, vector: &[f32], layer: u8
         .put(node_key(TAG_INFO, id).to_vec(), encode_value(&layer));
     txn.state.next_node_id = id + 1;
     txn.state.node_count += 1;
-    VecDex::<u64, L2>::link_node(&L2, &mut txn, &idx.config, id, vector, layer).unwrap();
+    VecDex::<u64, D>::link_node(&idx.metric, &mut txn, &idx.config, id, vector, layer)
+        .unwrap();
     let rows = txn.finish();
     rows.commit(&mut idx.store).unwrap();
 }
@@ -3123,4 +3129,135 @@ fn all_six_live_search_variants_match_captured_view_and_isolate_later_writes() {
             .search_ef_with_raw_filter(&query, k, ef, raw_pred)
             .unwrap(),
     );
+}
+
+#[test]
+fn negative_nan_distances_rank_last_and_ord_s_matches_eq() {
+    use std::{cmp::Ordering, rc::Rc};
+
+    // OrdS must satisfy Eq/Ord consistency across signed zeros and both NaN signs.
+    let neg_nan = f32::from_bits(0xffc0_0000);
+    let pos_nan = f32::from_bits(0x7fc0_0000);
+    assert!(neg_nan.is_nan() && neg_nan.is_sign_negative());
+    assert!(pos_nan.is_nan() && pos_nan.is_sign_positive());
+
+    assert!(hnsw::OrdS(neg_nan) == hnsw::OrdS(pos_nan));
+    assert_eq!(
+        hnsw::OrdS(neg_nan).cmp(&hnsw::OrdS(pos_nan)),
+        Ordering::Equal
+    );
+    assert_eq!(
+        hnsw::OrdS(neg_nan).cmp(&hnsw::OrdS(f32::INFINITY)),
+        Ordering::Greater
+    );
+    assert_eq!(
+        hnsw::OrdS(neg_nan).cmp(&hnsw::OrdS(f32::NEG_INFINITY)),
+        Ordering::Greater
+    );
+    assert_eq!(hnsw::OrdS(-0.0f32).cmp(&hnsw::OrdS(0.0f32)), Ordering::Less);
+    assert!(hnsw::OrdS(-0.0f32) != hnsw::OrdS(0.0f32));
+
+    let neg_nan64 = f64::from_bits(0xfff8_0000_0000_0000);
+    assert_eq!(
+        hnsw::OrdS(neg_nan64).cmp(&hnsw::OrdS(f64::INFINITY)),
+        Ordering::Greater
+    );
+
+    #[derive(Clone, Default, Debug, Serialize, Deserialize)]
+    struct NegNanOnSentinel;
+
+    impl DistanceMetric<f32> for NegNanOnSentinel {
+        fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
+            if a[0] < 0.0 || b[0] < 0.0 {
+                f32::from_bits(0xffc0_0000)
+            } else {
+                L2.distance(a, b)
+            }
+        }
+    }
+
+    // Search with ef = 1 when the entry point evaluates to negative NaN must still
+    // explore neighbors and rank finite matches ahead of NaN.
+    let cfg = HnswConfig {
+        dim: 2,
+        m: 2,
+        m_max0: 4,
+        ef_construction: 8,
+        ef_search: 1,
+    };
+    let mut idx: VecDex<u64, NegNanOnSentinel, f32> = VecDex::new(cfg.clone()).unwrap();
+    insert_at_layer(&mut idx, 0, &[-1.0, 0.0], 0);
+    insert_at_layer(&mut idx, 1, &[1.0, 0.0], 0);
+    insert_at_layer(&mut idx, 2, &[2.0, 0.0], 0);
+    idx.store
+        .insert(hnsw::adj_key(0, 0), hnsw::encode_neighbors(&[1]));
+    idx.store
+        .insert(hnsw::adj_key(0, 1), hnsw::encode_neighbors(&[0, 2]));
+    idx.store
+        .insert(hnsw::adj_key(0, 2), hnsw::encode_neighbors(&[1]));
+
+    let best = idx.search_ef(&[1.0, 0.0], 1, 1).unwrap();
+    assert_eq!(best.len(), 1);
+    assert_eq!(best[0].0, 1);
+    assert_eq!(best[0].1, 0.0);
+
+    let all = idx.search_ef(&[1.0, 0.0], 3, 4).unwrap();
+    assert_eq!(all[0].0, 1);
+    assert_eq!(all[1].0, 2);
+    assert_eq!(all[2].0, 0);
+    assert!(all[2].1.is_nan());
+
+    // Neighbor selection must not prefer negative NaN over finite candidates.
+    let vecs: HashMap<u64, Rc<Vec<f32>>> = [
+        (0, Rc::new(vec![-1.0, 0.0])),
+        (1, Rc::new(vec![1.0, 0.0])),
+        (2, Rc::new(vec![2.0, 0.0])),
+    ]
+    .into_iter()
+    .collect();
+    let selected = hnsw::select_neighbors_heuristic(
+        &NegNanOnSentinel,
+        &[(neg_nan, 0), (1.0, 2), (0.0, 1)],
+        2,
+        &|id| Ok(vecs.get(&id).cloned()),
+    )
+    .unwrap();
+    assert_eq!(selected, vec![1, 2]);
+
+    // Entry-point repair reconnecting an isolated entry point must prefer a finite
+    // neighbor over a negative-NaN candidate.
+    let mut repair_idx: VecDex<u64, NegNanOnSentinel, f32> = VecDex::new(cfg).unwrap();
+    insert_at_layer(&mut repair_idx, 0, &[10.0, 0.0], 1);
+    insert_at_layer(&mut repair_idx, 1, &[-1.0, 0.0], 0);
+    insert_at_layer(&mut repair_idx, 2, &[1.0, 0.0], 0);
+    insert_at_layer(&mut repair_idx, 3, &[1.5, 0.0], 1);
+    // Isolate node 3 (the surviving max-layer candidate after removing node 0).
+    repair_idx
+        .store
+        .insert(hnsw::adj_key(0, 0), hnsw::encode_neighbors(&[1, 2]));
+    repair_idx.store.remove(hnsw::adj_key(0, 3));
+    repair_idx.store.remove(hnsw::adj_key(1, 3));
+    repair_idx.store.remove(hnsw::adj_key(1, 0));
+    repair_idx
+        .store
+        .insert(hnsw::adj_key(0, 1), hnsw::encode_neighbors(&[0, 2]));
+    repair_idx
+        .store
+        .insert(hnsw::adj_key(0, 2), hnsw::encode_neighbors(&[0, 1]));
+    repair_idx.remove(&0).unwrap();
+    let ep_neighbors = hnsw::get_neighbors(&repair_idx.store, 0, 3).unwrap();
+    assert_eq!(ep_neighbors, vec![2]);
+
+    // Built-in InnerProduct overflow produces NaN (negative NaN on aarch64); finite
+    // matches must still sort ahead of NaN on every supported architecture.
+    let mut ip: VecDex<u64, InnerProduct, f32> = VecDex::new(HnswConfig {
+        dim: 2,
+        ef_search: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    ip.insert(&0, &[1e38, 1e38]).unwrap();
+    ip.insert(&1, &[1.0, -1.0]).unwrap();
+    let ip_hits = ip.search_ef(&[1e38, -1e38], 1, 2).unwrap();
+    assert_eq!(ip_hits[0].0, 1);
 }

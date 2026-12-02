@@ -1496,8 +1496,9 @@ where
                     && let Some(vector) = txn.read_vec(id)?
                 {
                     let distance = metric.distance(&ep_vec, &vector);
-                    if nearest.is_none_or(|(best, _)| distance.total_cmp(&best).is_lt())
-                    {
+                    if nearest.is_none_or(|(best, _)| {
+                        hnsw::cmp_distance(distance, best).is_lt()
+                    }) {
                         nearest = Some((distance, id));
                     }
                 }

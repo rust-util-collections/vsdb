@@ -13,8 +13,29 @@ use vsdb_core::basic::mapx_raw::MapxRaw;
 
 // ---- Ordered scalar wrapper (for BinaryHeap) ----------------------------
 
-#[derive(Clone, Copy, PartialEq)]
+/// Orders distances consistently across architectures, placing every `NaN`
+/// (regardless of sign bit) after `+inf` while preserving IEEE-754 total order
+/// for all non-`NaN` values.
+#[inline]
+pub(crate) fn cmp_distance<S: Scalar>(a: S, b: S) -> Ordering {
+    let a_nan = S::zero().partial_cmp(&a).is_none();
+    let b_nan = S::zero().partial_cmp(&b).is_none();
+    match (a_nan, b_nan) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => a.total_cmp(&b),
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct OrdS<S: Scalar>(pub S);
+
+impl<S: Scalar> PartialEq for OrdS<S> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
 
 impl<S: Scalar> Eq for OrdS<S> {}
 
@@ -26,7 +47,7 @@ impl<S: Scalar> PartialOrd for OrdS<S> {
 
 impl<S: Scalar> Ord for OrdS<S> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0.total_cmp(&other.0)
+        cmp_distance(self.0, other.0)
     }
 }
 
@@ -220,7 +241,7 @@ pub(super) fn search_scored_layer<S: Scalar, A: AdjRead + ?Sized>(
         // worst of `ef` results.
         if result.len() >= ef
             && let Some(&(OrdS(f_dist), _)) = result.peek()
-            && c_dist.total_cmp(&f_dist) == Ordering::Greater
+            && cmp_distance(c_dist, f_dist) == Ordering::Greater
         {
             break;
         }
@@ -242,9 +263,9 @@ pub(super) fn search_scored_layer<S: Scalar, A: AdjRead + ?Sized>(
             // Skip neighbors farther than the worst result once `ef`
             // results are held.
             let worse_than_worst = result.len() >= ef
-                && result
-                    .peek()
-                    .is_some_and(|&(OrdS(f), _)| n_dist.total_cmp(&f) != Ordering::Less);
+                && result.peek().is_some_and(|&(OrdS(f), _)| {
+                    cmp_distance(n_dist, f) != Ordering::Less
+                });
             if worse_than_worst {
                 continue;
             }
@@ -261,7 +282,7 @@ pub(super) fn search_scored_layer<S: Scalar, A: AdjRead + ?Sized>(
 
     let mut out: Vec<(S, u64)> =
         result.into_iter().map(|(OrdS(d), id)| (d, id)).collect();
-    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out.sort_by(|a, b| cmp_distance(a.0, b.0));
     Ok(out)
 }
 
@@ -274,7 +295,7 @@ pub(crate) fn select_neighbors_simple<S: Scalar>(
     m: usize,
 ) -> Vec<u64> {
     let mut sorted: Vec<_> = candidates.to_vec();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    sorted.sort_by(|a, b| cmp_distance(a.0, b.0));
     sorted.iter().take(m).map(|&(_, id)| id).collect()
 }
 
@@ -290,7 +311,7 @@ pub(crate) fn select_neighbors_heuristic<S: Scalar, D: DistanceMetric<S>>(
     get_vector: &dyn Fn(u64) -> Result<Option<Rc<Vec<S>>>>,
 ) -> Result<Vec<u64>> {
     let mut sorted: Vec<_> = candidates.to_vec();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    sorted.sort_by(|a, b| cmp_distance(a.0, b.0));
 
     let capacity = m.min(candidates.len());
     let mut selected: Vec<(S, u64)> = Vec::with_capacity(capacity);
@@ -308,7 +329,7 @@ pub(crate) fn select_neighbors_heuristic<S: Scalar, D: DistanceMetric<S>>(
         let mut is_diverse = true;
         for sel_vec in &selected_vecs {
             let dist_to_sel = metric.distance(&cand_vec, sel_vec);
-            if dist_to_sel.total_cmp(&dist_to_query) == Ordering::Less {
+            if cmp_distance(dist_to_sel, dist_to_query) == Ordering::Less {
                 is_diverse = false;
                 break;
             }
