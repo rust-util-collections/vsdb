@@ -2,8 +2,9 @@
 
 Project skills must follow these shared workflow rules.
 
-**Hard rules:** user-invoked only · local commits and release tags (never push) ·
-no history rewrite · one independent issue per commit · no automatic PR or major bump.
+**Hard rules:** user-invoked only · local commits and release tags by default ·
+no history rewrite, push, or force-push without the user's explicit request · one
+independent issue per commit · no automatic PR or major bump.
 
 Version bumps require the local annotated release tag defined in
 [commit-protocol.md](commit-protocol.md#lockstep-version-and-tag).
@@ -67,8 +68,10 @@ One issue / root cause / behavior change → one commit.
 - Multiple symptoms only if same root cause.
 - No drive-by cleanup, format churn, or refactors.
 - Stage exact paths/hunks; no broad `git add -A`, `-u`, `.`, or `git commit -a`. Inspect `git diff --cached` before every commit.
-- New commits only — no amend, rebase, history rewrite, or force-push. No remote
-  push or automatic PR. Do not run destructive `make clean_all` as part of a skill.
+- New commits only by default; amend, rebase, history rewrite, or force-push
+  require the user's explicit request. No remote push or automatic PR without
+  the user's explicit request. Do not run destructive `make clean_all` as part of
+  a skill.
 
 ## 4. Validation and failure
 

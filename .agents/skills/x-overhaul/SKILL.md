@@ -14,8 +14,9 @@ invoke or load `x-review`, `x-fix`, or `x-commit`; shared rules live in
 `docs/ai/` and are linked where they apply.
 
 **Hard rules** ([workflow-policy.md](../../../docs/ai/workflow-policy.md)):
-user-invoked only · local commits and local annotated release tags only — never
-create a branch, push, open a PR, publish, deploy, amend, or rewrite history ·
+user-invoked only · local commits and local annotated release tags by default —
+creating a branch, pushing, opening a PR, publishing, deploying, amending, or
+rewriting history requires the user's explicit request ·
 one root cause per commit · never touch unowned baseline · never accept a public
 API or persisted-format break or choose a major bump on the user's behalf.
 Ground every finding and fix in a named VSDB collection, storage/recovery
@@ -209,7 +210,8 @@ uncommitted and report it. Never revert unowned edits.
    unowned dirty Rust/manifest baseline exists, gate `HEAD` in a disposable
    worktree (`workflow-policy.md` §4).
 4. **Failures:** a re-review finding or gate failure gets a new focused fix
-   commit (never amend), then re-run the affected checks.
+   commit (do not amend unless the user explicitly requests it), then re-run the
+   affected checks.
 5. **Release** once, per `commit-protocol.md` §Lockstep version and tag: re-run
    the owed check, then bump the patch version, update the CHANGELOG, and
    create the annotated tag. Do this only when the full gate passed on the final

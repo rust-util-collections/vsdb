@@ -77,7 +77,8 @@ Keep the ledger across commits. Stage only freeze set + this-invocation fix/form
 7. Match repo commit style; HEREDOC multi-line; no co-author/generated-by.
 8. Verify commit; compare `git status --short` to baseline.
 
-Never amend a prior commit for a later fix.
+Do not amend a prior commit for a later fix unless the user explicitly requests
+it.
 
 ## Final workspace gate
 

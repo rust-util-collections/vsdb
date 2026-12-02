@@ -95,5 +95,5 @@ Zero → say so + what was covered.
 
 Sequential fixes; preserve baseline; stop on inseparable ownership overlap. Regression test +
 per-unit checks from [commit-protocol.md](../../../docs/ai/commit-protocol.md) steps 2–4 per fix (no
-staging); re-review; update audit. No version/commit/push — user runs
-`$x-commit` after inspect.
+staging); re-review; update audit. No version/commit/push unless the user
+explicitly requests it — by default the user runs `$x-commit` after inspect.

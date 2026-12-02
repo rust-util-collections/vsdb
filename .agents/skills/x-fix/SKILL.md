@@ -8,7 +8,8 @@ description: Fix confirmed VSDB correctness and compatibility defects recorded i
 Resolve repository paths from the Git root; Markdown links are relative to
 this file. Read invocation arguments from the user prompt.
 
-Clear actionable `docs/audit.md` Open → self-review → local commits. Never push.
+Clear actionable `docs/audit.md` Open → self-review → local commits. Do not push
+unless the user explicitly requests it.
 No autonomous major. User-invoked only. New commits only.
 
 Follow the [maintenance scope](../../../docs/ai/workflow-policy.md#maintenance-scope). Verify each

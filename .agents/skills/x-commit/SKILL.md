@@ -9,8 +9,9 @@ Resolve repository paths from the Git root; Markdown links are relative to
 this file. Read invocation arguments from the user prompt.
 
 Review owned worktree changes → fix confirmed defects → validate → local commits.
-Never push. No autonomous major. User-invoked only. New commits only
-(no amend/rebase/force-push).
+Do not push without the user's explicit request. No autonomous major.
+User-invoked only. New commits only by default; amend, rebase, and force-push
+require the user's explicit request.
 
 Follow the [maintenance scope](../../../docs/ai/workflow-policy.md#maintenance-scope). The requested
 work is the owned local diff plus the callers and tests needed to validate it.
@@ -60,7 +61,8 @@ Investigate parallel OK; edit/commit sequential.
 ### 3. Validate and commit
 
 [commit-protocol.md](../../../docs/ai/commit-protocol.md) per unit: format, lint, targeted tests (no `/home` cleanup),
-exact stage, inspect cached diff, one new commit. Never amend.
+exact stage, inspect cached diff, one new commit. Do not amend unless the user
+explicitly requests it.
 
 ### 4. Final gate, version, and tag
 
