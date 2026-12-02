@@ -21,8 +21,16 @@ fn structural(c: &mut Criterion) {
         .sample_size(10)
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(3));
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
     let running = AtomicBool::new(true);
     thread::scope(|scope| {
+        let _stop = Stop(&running);
         scope.spawn(|| {
             let mut unrelated = MapxRaw::new();
             let mut seq = 0u64;
@@ -64,7 +72,6 @@ fn structural(c: &mut Criterion) {
                 })
             });
         }
-        running.store(false, Ordering::Relaxed);
     });
     group.finish();
 }
