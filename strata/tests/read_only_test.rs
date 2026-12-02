@@ -3,7 +3,7 @@
 #[path = "../../tools/dev/read_only.rs"]
 mod read_only;
 
-use std::{env, fs};
+use std::{env, fs, path::PathBuf, process::Command};
 use vsdb::{
     DagMapRawKey, HnswConfig, InstanceId, Mapx, MetricKind, MptCalc, OpenMode, Orphan,
     SlotDex, VecDexDyn, VecDexL2, VerMap, VerMapWithProof, VsdbError, VsdbOptions,
@@ -198,4 +198,49 @@ fn read_only_reader_helper() {
         proof.save_cache(commit),
         Err(VsdbError::ReadOnly { .. })
     ));
+}
+
+#[test]
+fn invalid_composite_configs_do_not_freeze_base_dir() {
+    const CHILD_CHOSEN: &str = "VSDB_INVALID_COMPOSITE_CONFIG_CHOSEN";
+
+    if let Some(chosen) = env::var_os(CHILD_CHOSEN) {
+        let chosen = PathBuf::from(chosen);
+        assert!(matches!(
+            SlotDex::<u64, u64>::new(1, false),
+            Err(VsdbError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            VecDexL2::<u64>::new(HnswConfig {
+                dim: 0,
+                ..Default::default()
+            }),
+            Err(VsdbError::InvalidConfig { .. })
+        ));
+        vsdb_configure(VsdbOptions::new(&chosen)).unwrap();
+        assert_eq!(vsdb_get_base_dir(), chosen);
+        return;
+    }
+
+    let scratch = env::temp_dir().join(format!(
+        "vsdb_composite_nofreeze_{}",
+        rand::random::<u128>()
+    ));
+    let out = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "invalid_composite_configs_do_not_freeze_base_dir",
+            "--nocapture",
+        ])
+        .env(CHILD_CHOSEN, scratch.join("chosen"))
+        .env("VSDB_BASE_DIR", scratch.join("unused"))
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&scratch);
+    assert!(
+        out.status.success(),
+        "child failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }

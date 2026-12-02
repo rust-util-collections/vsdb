@@ -335,6 +335,11 @@ fn read_pending_creates(base: &Path) -> Result<Vec<PendingCreate>> {
 }
 
 fn save_pending_creates(base: &Path, entries: &[PendingCreate]) -> Result<()> {
+    if vsdb_is_read_only() {
+        return Err(VsdbError::ReadOnly {
+            operation: "pending namespace creation write",
+        });
+    }
     let mut bytes = PENDING_CREATE_MAGIC.to_vec();
     postcard::to_io(entries, &mut bytes)?;
     REGISTRY_DIR_UNSYNCED.store(true, Ordering::Release);
@@ -864,6 +869,11 @@ fn reclaim_unregistered_owned_root(
     root: &Path,
     reg: &RegistryFile,
 ) -> Result<()> {
+    if vsdb_is_read_only() {
+        return Err(VsdbError::ReadOnly {
+            operation: "namespace creation",
+        });
+    }
     let universe_id = super::universe::active()?.id;
     let is_unregistered_burnt = |id: NsId| {
         id != DEFAULT_NS_ID && id < reg.next_id && reg.entries.iter().all(|r| r.id != id)
@@ -1002,10 +1012,18 @@ impl Namespace {
                 operation: "namespace creation",
             });
         }
-        // The registry materializes under the default base dir, pinning
-        // it — same rule as every other derived path.
-        vsdb_freeze_base_dir();
+        #[cfg(test)]
+        tests::pause_before_freeze();
+        // The registry materializes under the default base dir, pinning it.
+        // `vsdb_get_base_dir` acquires `VSDB_BASE_DIR` and freezes
+        // configuration so a racing `vsdb_configure` either completes first
+        // (caught by the re-check below) or fails with `BaseDirFrozen`.
         let base = vsdb_get_base_dir();
+        if vsdb_is_read_only() {
+            return Err(VsdbError::ReadOnly {
+                operation: "namespace creation",
+            });
+        }
         let shards = opts.shards.clamp(1, 64);
 
         let _g = REGISTRY_LOCK.lock();
@@ -1410,8 +1428,14 @@ impl Namespace {
         if id == DEFAULT_NS_ID {
             return Err(ns_err("the default namespace cannot be destroyed"));
         }
-        vsdb_freeze_base_dir();
+        #[cfg(test)]
+        tests::pause_before_freeze();
         let base = vsdb_get_base_dir();
+        if vsdb_is_read_only() {
+            return Err(VsdbError::ReadOnly {
+                operation: "namespace destruction",
+            });
+        }
         let _g = REGISTRY_LOCK.lock();
         // The not-open check MUST run under REGISTRY_LOCK: `open` inserts
         // into OPEN_NAMESPACES while holding it, so checking here closes
@@ -1455,8 +1479,14 @@ impl Namespace {
                  via VSDB_BASE_DIR / vsdb_configure before first use",
             ));
         }
-        vsdb_freeze_base_dir();
+        #[cfg(test)]
+        tests::pause_before_freeze();
         let base = vsdb_get_base_dir();
+        if vsdb_is_read_only() {
+            return Err(VsdbError::ReadOnly {
+                operation: "namespace relocation",
+            });
+        }
         let new_path = new_path.as_ref();
 
         let _g = REGISTRY_LOCK.lock();
@@ -1609,6 +1639,11 @@ fn ns_close_impl(
 
 impl RegistryFile {
     pub(super) fn save(&self, base: &Path) -> Result<()> {
+        if vsdb_is_read_only() {
+            return Err(VsdbError::ReadOnly {
+                operation: "namespace registry write",
+            });
+        }
         let mut bytes = REGISTRY_MAGIC.to_vec();
         postcard::to_io(self, &mut bytes)?;
         REGISTRY_DIR_UNSYNCED.store(true, Ordering::Release);
@@ -1648,7 +1683,17 @@ pub(crate) fn flush_all_open() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, panic::catch_unwind};
+    use crate::common::{VsdbOptions, vsdb_configure, vsdb_flush};
+    use std::{
+        cell::Cell,
+        env,
+        panic::catch_unwind,
+        process::Command,
+        sync::mpsc::{Receiver, SyncSender, sync_channel},
+        thread,
+    };
+
+    type FreezeRendezvous = (SyncSender<()>, Receiver<()>);
 
     thread_local! {
         static OCCUPY_PENDING_ROOT: RefCell<Option<PathBuf>> = const {RefCell::new(None)};
@@ -1656,6 +1701,16 @@ mod tests {
         static INTERRUPTED_ID: Cell<Option<NsId>> = const { Cell::new(None) };
         static REMOVE_ROOT_BEFORE_WIPE: Cell<bool> = const { Cell::new(false) };
         static REPLACE_ROOT_WITH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static BEFORE_FREEZE_HOOK: RefCell<Option<FreezeRendezvous>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn pause_before_freeze() {
+        if let Some((entered, resume)) =
+            BEFORE_FREEZE_HOOK.with(|slot| slot.borrow_mut().take())
+        {
+            entered.send(()).expect("notify configure thread");
+            resume.recv().expect("wait for configure thread");
+        }
     }
 
     pub(super) fn before_root_wipe(root: &Path) {
@@ -1942,5 +1997,168 @@ mod tests {
         assert!(validate_registry(&reg).is_err());
         reg.entries[0] = record(1, 65);
         assert!(validate_registry(&reg).is_err());
+    }
+
+    fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let dst_path = dst.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_dir_all(&entry.path(), &dst_path)?;
+            } else {
+                fs::copy(entry.path(), dst_path)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_ops_racing_read_only_configure_do_not_mutate_store() {
+        const CHILD_ROLE: &str = "VSDB_NS_RO_TOCTOU_ROLE";
+        const CHILD_SCRATCH: &str = "VSDB_NS_RO_TOCTOU_SCRATCH";
+
+        if let Some(role) = env::var_os(CHILD_ROLE) {
+            let scratch = PathBuf::from(env::var_os(CHILD_SCRATCH).unwrap());
+            let base = scratch.join("base");
+            let burnt_root = scratch.join("burnt_root");
+            let reloc_root = scratch.join("reloc_root");
+            let role = role.to_str().unwrap();
+
+            if role == "seed" {
+                vsdb_configure(VsdbOptions::new(&base)).unwrap();
+                let _ = Namespace::default_ns();
+
+                let burnt = Namespace::create_with(NamespaceOpts {
+                    shards: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+                let burnt_id = burnt.id();
+                burnt.close().unwrap();
+                Namespace::destroy(burnt_id).unwrap();
+
+                let burnt_sys = burnt_root.join("__SYSTEM__");
+                fs::create_dir_all(&burnt_sys).unwrap();
+                let uid = super::super::universe::active().unwrap().id;
+                fs::write(
+                    burnt_sys.join("__initializing__"),
+                    super::super::universe::engine_bytes(uid, burnt_id, 1),
+                )
+                .unwrap();
+                {
+                    let _g = REGISTRY_LOCK.lock();
+                    save_pending_creates(
+                        &base,
+                        &[PendingCreate {
+                            universe: uid,
+                            id: burnt_id,
+                            shards: 1,
+                            path: burnt_root.to_str().unwrap().to_owned(),
+                        }],
+                    )
+                    .unwrap();
+                }
+
+                let target = Namespace::create_with(NamespaceOpts {
+                    shards: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+                let target_id = target.id();
+                let target_path = target.path().to_path_buf();
+                target.close().unwrap();
+                copy_dir_all(&target_path, &reloc_root).unwrap();
+                fs::write(scratch.join("target_id"), target_id.to_le_bytes()).unwrap();
+                vsdb_flush();
+                return;
+            }
+
+            let target_id = u64::from_le_bytes(
+                fs::read(scratch.join("target_id"))
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            );
+            let (entered_tx, entered_rx) = sync_channel(0);
+            let (resume_tx, resume_rx) = sync_channel(0);
+            let burnt_for_thread = burnt_root.clone();
+            let reloc_for_thread = reloc_root.clone();
+            let role_owned = role.to_owned();
+
+            let worker = thread::spawn(move || {
+                BEFORE_FREEZE_HOOK
+                    .with(|slot| slot.replace(Some((entered_tx, resume_rx))));
+                match role_owned.as_str() {
+                    "create" => Namespace::create_with(NamespaceOpts {
+                        path: Some(burnt_for_thread),
+                        shards: 1,
+                        ..Default::default()
+                    })
+                    .map(|_| ()),
+                    "destroy" => Namespace::destroy(target_id),
+                    "relocate" => Namespace::relocate(target_id, &reloc_for_thread),
+                    other => panic!("unexpected role {other}"),
+                }
+            });
+
+            entered_rx.recv().expect("worker entered freeze window");
+            vsdb_configure(VsdbOptions::read_only(&base)).unwrap();
+            resume_tx.send(()).expect("resume worker");
+
+            let err = worker.join().unwrap().unwrap_err();
+            let expected_op = match role {
+                "create" => "namespace creation",
+                "destroy" => "namespace destruction",
+                "relocate" => "namespace relocation",
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(err, VsdbError::ReadOnly { operation } if operation == expected_op),
+                "role {role}: expected ReadOnly({expected_op:?}), got {err:?}"
+            );
+            assert!(
+                !REGISTRY_DIR_UNSYNCED.load(Ordering::Acquire),
+                "role {role}: read-only failure left REGISTRY_DIR_UNSYNCED set"
+            );
+            assert!(
+                burnt_root.join("__SYSTEM__/__initializing__").is_file(),
+                "role {role}: read-only race removed burnt root sentinel"
+            );
+            return;
+        }
+
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let scratch = env::temp_dir()
+            .join(format!("vsdb_ns_ro_toctou_{}", rand::random::<u128>()));
+        fs::create_dir_all(&scratch).unwrap();
+        let _cleanup = RemoveOnDrop(scratch.clone());
+        let base = scratch.join("base");
+
+        for role in ["seed", "create", "destroy", "relocate"] {
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "common::namespace::tests::write_ops_racing_read_only_configure_do_not_mutate_store",
+                    "--nocapture",
+                ])
+                .env(CHILD_ROLE, role)
+                .env(CHILD_SCRATCH, &scratch)
+                .env("VSDB_BASE_DIR", &base)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "role {role} failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
     }
 }

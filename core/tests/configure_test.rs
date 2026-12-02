@@ -3,8 +3,8 @@ mod legacy_budget;
 
 use std::{env, fs, path::PathBuf, process::Command};
 use vsdb_core::{
-    MapxRaw, Namespace, VsdbError, VsdbOptions, vsdb_configure, vsdb_get_base_dir,
-    vsdb_get_custom_dir, vsdb_get_system_dir,
+    DEFAULT_NS_ID, MapxRaw, Namespace, VsdbError, VsdbOptions, vsdb_configure,
+    vsdb_get_base_dir, vsdb_get_custom_dir, vsdb_get_system_dir,
 };
 
 #[test]
@@ -441,4 +441,46 @@ fn legacy_budget_honors_explicit_env_override_in_child_process() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn invalid_default_namespace_admin_ops_do_not_freeze_base_dir() {
+    const CHILD_CHOSEN: &str = "VSDB_INVALID_DEFAULT_NS_ADMIN_CHOSEN";
+
+    if let Some(chosen) = env::var_os(CHILD_CHOSEN) {
+        let chosen = PathBuf::from(chosen);
+        assert!(matches!(
+            Namespace::destroy(DEFAULT_NS_ID),
+            Err(VsdbError::Namespace { .. })
+        ));
+        assert!(matches!(
+            Namespace::relocate(DEFAULT_NS_ID, chosen.join("elsewhere")),
+            Err(VsdbError::Namespace { .. })
+        ));
+        vsdb_configure(VsdbOptions::new(&chosen)).unwrap();
+        assert_eq!(vsdb_get_base_dir(), chosen);
+        return;
+    }
+
+    let scratch = env::temp_dir().join(format!(
+        "vsdb_default_ns_nofreeze_{}",
+        rand::random::<u128>()
+    ));
+    let out = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "invalid_default_namespace_admin_ops_do_not_freeze_base_dir",
+            "--nocapture",
+        ])
+        .env(CHILD_CHOSEN, scratch.join("chosen"))
+        .env("VSDB_BASE_DIR", scratch.join("unused"))
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&scratch);
+    assert!(
+        out.status.success(),
+        "child failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }

@@ -140,15 +140,21 @@ fn read_only_reader_helper() {
     ));
     assert!(matches!(
         Namespace::create(),
-        Err(VsdbError::ReadOnly { .. })
+        Err(VsdbError::ReadOnly {
+            operation: "namespace creation"
+        })
     ));
     assert!(matches!(
         Namespace::destroy(namespaced_id.ns.unwrap()),
-        Err(VsdbError::ReadOnly { .. })
+        Err(VsdbError::ReadOnly {
+            operation: "namespace destruction"
+        })
     ));
     assert!(matches!(
         Namespace::relocate(namespaced_id.ns.unwrap(), base.join("relocated")),
-        Err(VsdbError::ReadOnly { .. })
+        Err(VsdbError::ReadOnly {
+            operation: "namespace relocation"
+        })
     ));
     assert!(matches!(
         default_map.clone_in(&default_map.namespace()),

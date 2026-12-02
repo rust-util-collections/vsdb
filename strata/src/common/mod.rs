@@ -78,10 +78,18 @@ pub(crate) fn ensure_writable(ns: &Namespace, operation: &'static str) -> Result
 
 pub(crate) fn ensure_process_writable(operation: &'static str) -> Result<()> {
     if vsdb_open_mode() == OpenMode::ReadOnly {
-        Err(error::VsdbError::ReadOnly { operation })
-    } else {
-        Ok(())
+        return Err(error::VsdbError::ReadOnly { operation });
     }
+    #[cfg(test)]
+    tests::pause_before_freeze();
+    // Freeze configuration under `VSDB_BASE_DIR` before re-checking the mode so
+    // a racing `vsdb_configure(VsdbOptions::read_only(..))` cannot flip the
+    // process read-only between this guard and the caller's `MapxRaw::new()`.
+    let _ = vsdb_get_base_dir();
+    if vsdb_open_mode() == OpenMode::ReadOnly {
+        return Err(error::VsdbError::ReadOnly { operation });
+    }
+    Ok(())
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -219,5 +227,126 @@ mod type_tag_test {
         let restored: Mapx<u8, u8> = postcard::from_bytes(&frame).unwrap();
         assert_eq!(restored.get(&7), Some(11));
         assert!(postcard::from_bytes::<Mapx<u8, u16>>(&frame).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HnswConfig, L2, SlotDex, VecDexL2};
+    use std::{
+        cell::RefCell,
+        env,
+        panic::catch_unwind,
+        path::PathBuf,
+        process::Command,
+        sync::mpsc::{Receiver, SyncSender, sync_channel},
+    };
+
+    type FreezeRendezvous = (SyncSender<()>, Receiver<()>);
+
+    thread_local! {
+        static BEFORE_FREEZE_HOOK: RefCell<Option<FreezeRendezvous>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn pause_before_freeze() {
+        if let Some((entered, resume)) =
+            BEFORE_FREEZE_HOOK.with(|slot| slot.borrow_mut().take())
+        {
+            entered.send(()).expect("notify configure thread");
+            resume.recv().expect("wait for configure thread");
+        }
+    }
+
+    #[test]
+    fn constructors_racing_read_only_configure_return_read_only_without_panic() {
+        const CHILD_ROLE: &str = "VSDB_STRATA_RO_TOCTOU_ROLE";
+        const CHILD_BASE: &str = "VSDB_STRATA_RO_TOCTOU_BASE";
+
+        if let Some(role) = env::var_os(CHILD_ROLE) {
+            let base = PathBuf::from(env::var_os(CHILD_BASE).unwrap());
+            let role = role.to_str().unwrap();
+
+            if role == "seed" {
+                vsdb_configure(VsdbOptions::new(&base)).unwrap();
+                let _ = Namespace::default_ns();
+                vsdb_flush();
+                return;
+            }
+
+            let (entered_tx, entered_rx) = sync_channel(0);
+            let (resume_tx, resume_rx) = sync_channel(0);
+            let role_owned = role.to_owned();
+
+            let worker = thread::spawn(move || {
+                BEFORE_FREEZE_HOOK
+                    .with(|slot| slot.replace(Some((entered_tx, resume_rx))));
+                catch_unwind(|| match role_owned.as_str() {
+                    "slotdex" => SlotDex::<u64, u64>::new(8, false).map(|_| ()),
+                    "vecdex" => VecDexL2::<u64>::new_with_metric(
+                        L2,
+                        HnswConfig {
+                            dim: 4,
+                            ..Default::default()
+                        },
+                    )
+                    .map(|_| ()),
+                    other => panic!("unexpected role {other}"),
+                })
+            });
+
+            entered_rx.recv().expect("worker entered freeze window");
+            vsdb_configure(VsdbOptions::read_only(&base)).unwrap();
+            resume_tx.send(()).expect("resume worker");
+
+            let outcome = worker
+                .join()
+                .unwrap()
+                .expect("constructor must return Err(ReadOnly) instead of panicking");
+            let expected_op = match role {
+                "slotdex" => "slot index new",
+                "vecdex" => "vector index new",
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(outcome, Err(VsdbError::ReadOnly { operation }) if operation == expected_op),
+                "role {role}: expected Err(ReadOnly({expected_op:?})), got {outcome:?}"
+            );
+            return;
+        }
+
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let scratch = env::temp_dir()
+            .join(format!("vsdb_strata_ro_toctou_{}", rand::random::<u128>()));
+        fs::create_dir_all(&scratch).unwrap();
+        let _cleanup = RemoveOnDrop(scratch.clone());
+        let base = scratch.join("base");
+
+        for role in ["seed", "slotdex", "vecdex"] {
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "common::tests::constructors_racing_read_only_configure_return_read_only_without_panic",
+                    "--nocapture",
+                ])
+                .env(CHILD_ROLE, role)
+                .env(CHILD_BASE, &base)
+                .env("VSDB_BASE_DIR", &base)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "role {role} failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
     }
 }
