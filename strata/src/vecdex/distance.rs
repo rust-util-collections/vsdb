@@ -295,10 +295,11 @@ fn scaled_cosine_distance<S: Scalar>(a: &[S], b: &[S]) -> Option<S> {
     let (mut scale_a, mut scale_b) = (zero, zero);
     for (&x, &y) in a.iter().zip(b) {
         // Finite scalars multiplied by zero produce signed zero; NaN
-        // and either infinity do not. Scalar has no is_finite/abs API.
+        // and either infinity do not (matching Scalar::is_finite's default).
         if x * zero != zero || y * zero != zero {
             return None;
         }
+        // Scalar defines is_finite, but not abs.
         let abs_x = if x < zero { -x } else { x };
         let abs_y = if y < zero { -y } else { y };
         if abs_x > scale_a {

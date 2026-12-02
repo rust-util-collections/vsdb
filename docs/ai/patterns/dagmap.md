@@ -45,3 +45,5 @@
   destroy can use the owner saved in its destroying state.
 - Use iterative traversal on deep graphs. A clone remaps every copied parent,
   child and recovery link into the copied graph and retains local edge tokens.
+  Serialize structural writers through aliases for the duration of the copy:
+  the discovery walk and the per-node row capture are separate reads.

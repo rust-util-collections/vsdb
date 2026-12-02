@@ -112,5 +112,5 @@ last_event.try_sync_wal().unwrap();
 ```
 
 Use `collection.namespace().try_sync_wal()?` to fence all shards of a
-namespace, including those used by a composite index such as `SlotDex`.
+namespace, including the shard used by a composite index such as `SlotDex`.
 The basic collections' `sync_wal()` convenience method panics on errors.

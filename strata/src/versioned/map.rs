@@ -82,8 +82,9 @@ pub(crate) struct BranchRoots {
 /// crash-recovery anchors, and the `[0x07]` reference checkpoint — lives under
 /// **one** [`MapxRaw`] prefix on a single engine shard WAL:
 ///
-/// - `insert`, `remove`, `write_batch` and `discard` publish working-root
-///   changes in an ordinary atomic batch, without forcing a WAL sync.
+/// - `insert`, `remove`, `write_batch`, `edit_working` and `discard` publish
+///   working-root changes in an ordinary atomic batch, without forcing a WAL
+///   sync.
 /// - `bulk_load` and history changes (`commit`, `merge`, branch create/delete,
 ///   `rollback_to` and `set_main_branch`) publish the root or metadata in a
 ///   synchronous batch. A no-op can return without issuing a batch.
@@ -830,9 +831,10 @@ where
     }
 
     /// Reads and stages dependent edits on one working branch. A successful
-    /// callback publishes all edits together. Returning an error or unwinding
-    /// discards the overlay. A subsequent history commit retains its ordinary
-    /// durability. Writers to aliases of the branch still require exclusion.
+    /// callback publishes all edits together in an ordinary (unsynced) shard
+    /// batch. Returning an error or unwinding discards the overlay. A
+    /// subsequent history commit retains its ordinary durability. Writers to
+    /// aliases of the branch still require exclusion.
     ///
     /// The budget charges the encoded key and value plus 64 bytes per distinct
     /// edited key, including deletions. Replacements release their previous

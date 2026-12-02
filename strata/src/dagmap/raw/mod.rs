@@ -130,6 +130,8 @@ fn token(edge: u64) -> Vec<u8> {
 /// A node in a persistent overlay tree. Child lookups fall back to their
 /// parent. Serialize structural changes to a connected tree externally.
 /// Cloning deep-copies its connected component, including recovery links.
+/// Serialize writers through aliases for the duration of a clone: the
+/// discovery walk and the per-node row capture happen at different times.
 #[derive(Debug)]
 pub struct DagMapRaw {
     store: MapxRaw,
@@ -1113,6 +1115,11 @@ impl DagMapRaw {
 
     /// Copies all reachable nodes and links, including pending recovery links,
     /// to fresh prefixes on a single shard in the destination namespace.
+    ///
+    /// Serialize structural writers through aliases of the graph for the
+    /// duration of the copy: the discovery walk and the per-node row capture
+    /// happen at different times, so a concurrent mutation can make the copy
+    /// omit a link or mix source states.
     pub fn clone_in(&self, ns: &Namespace) -> Result<Self> {
         ensure_writable(ns, "DAG clone")?;
         let mut pending = vec![self.open(self.id())?];

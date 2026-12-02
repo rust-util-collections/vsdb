@@ -43,8 +43,9 @@ handles, collection contents and writable reopen across the upgrade.
 
 ## Typed-handle tags and wire decoders
 
-The runtime checks the universe, engine, registry, raw and typed envelopes
-(`VSUNI018`, `VSENG018`, `VSNREG02`, `VSMAPX02`, `VSTYPE04`). Keep those
+The runtime checks the universe, engine, registry, pending-create, raw,
+typed and DagMap node envelopes (`VSUNI018`, `VSENG018`, `VSNREG02`,
+`VSNPCR01`, `VSMAPX02`, `VSTYPE04`, `VSDAGN01`). Keep those
 identities and the MPT and SMT root and proof encodings stable. Exercise root
 hashes, proof verification and serialization when changing hash or transport code.
 [Native v18 proof fixture](../../strata/tests/fixtures/v18-roots-proofs.postcard)

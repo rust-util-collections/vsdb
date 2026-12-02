@@ -1,6 +1,6 @@
 ---
 name: x-tidy-docs
-description: Reconcile VSDB guides, examples and project skill instructions when consolidating duplicate material or correcting stale claims and links.
+description: Reconcile VSDB guides, examples and project skill instructions when consolidating duplicate material or correcting stale claims and links. Use only when the user explicitly invokes $x-tidy-docs.
 ---
 
 # Tidy VSDB documentation
