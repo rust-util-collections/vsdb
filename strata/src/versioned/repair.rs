@@ -3,7 +3,9 @@
 use super::{Commit, CommitId, NO_COMMIT, map::VerMap, store::*};
 use crate::{
     Result,
-    basic::persistent_btree::{BLOB, CLASS_MASK, EMPTY_ROOT, NodeView, object_key},
+    basic::persistent_btree::{
+        BLOB, CLASS_MASK, EMPTY_ROOT, NodeId, NodeView, object_key,
+    },
     common::{InstanceId, PrefixFrame, parse_prefix_handle_checked},
 };
 use std::collections::{HashMap, HashSet};
@@ -80,6 +82,40 @@ impl<K, V> VerMap<K, V> {
             }
         }
         Ok(refs)
+    }
+
+    /// Returns `target`'s tree root when `target` is reachable from a live
+    /// branch head. Unreachable orphan rows are never read.
+    pub(crate) fn reachable_commit_root(
+        &self,
+        target: CommitId,
+    ) -> Result<Option<NodeId>> {
+        if target == NO_COMMIT {
+            return Ok(None);
+        }
+        let mut seen = HashSet::new();
+        let mut work = Vec::new();
+        let mut heads = self.try_tag_range(HEAD)?;
+        while let Some((key, v)) = heads.try_step_next()? {
+            record_id(key)?;
+            let head = BranchHead::decode(v)?.head;
+            if head >= target && seen.insert(head) {
+                work.push(head);
+            }
+        }
+        drop(heads);
+        while let Some(id) = work.pop() {
+            let commit = self.get_commit_inner(id)?;
+            if id == target {
+                return Ok(Some(commit.root));
+            }
+            for parent in commit.parents {
+                if parent >= target && seen.insert(parent) {
+                    work.push(parent);
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn recover(&mut self, deep: bool) -> Result<GcStats> {

@@ -2035,3 +2035,102 @@ fn proof_and_map_handle_saves_preserve_each_type_and_legacy_metadata() {
         );
     }
 }
+
+fn orphan_commit_cache_ignored<T: super::TrieCalc>() {
+    use super::Checkpoint;
+    use crate::{
+        CommitId, VerMap, VerMapWithProof,
+        basic::persistent_btree::object_key,
+        versioned::store::{COMMIT, HEAD, row},
+    };
+
+    // Case A: an unreachable orphan commit with invalid parents (which
+    // read-only VerMap::open intentionally tolerates) must not cause
+    // VerMapWithProof::from_map to panic when a stale checkpoint names it.
+    let mut map = VerMap::<u32, u32>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &10).unwrap();
+    let live = map.commit(main).unwrap();
+    let expected_live = T::from_entries(map.at(live).unwrap().raw_iter())
+        .unwrap()
+        .root_hash();
+    let id = map.instance_id();
+    let sys_dir = map.namespace().system_dir();
+    let universe = map.namespace().universe_id();
+
+    let mut raw_hdr = map.tree.nodes.get([0]).unwrap();
+    let next_commit = u64::from_le_bytes(raw_hdr[9..17].try_into().unwrap());
+    let stale_orphan = CommitId::from_raw(next_commit);
+    raw_hdr[9..17].copy_from_slice(&(next_commit + 1).to_le_bytes());
+    let mut bad_commit = Vec::new();
+    bad_commit.extend_from_slice(&0u64.to_le_bytes()); // root = EMPTY_ROOT
+    bad_commit.extend_from_slice(&0u64.to_le_bytes()); // timestamp_us
+    bad_commit.extend_from_slice(&0u32.to_le_bytes()); // ref_count
+    bad_commit.extend_from_slice(&stale_orphan.raw().to_le_bytes()); // invalid self-parent
+    let mut batch = map.tree.nodes.batch();
+    batch.insert([0], raw_hdr);
+    batch.insert(row(COMMIT, stale_orphan.raw()), bad_commit);
+    batch.commit_sync().unwrap();
+
+    let mut fake = T::default();
+    fake.insert(&2u32.to_be_bytes(), &postcard::to_allocvec(&20u32).unwrap())
+        .unwrap();
+    fake.save_checkpoint(
+        &sys_dir,
+        Checkpoint {
+            universe,
+            map: id,
+            commit: stale_orphan.raw(),
+            tree_root: 0,
+        },
+    )
+    .unwrap();
+
+    let mut reopened = VerMapWithProof::<u32, u32, T>::from_map(map);
+    assert_eq!(reopened.merkle_root(main).unwrap(), expected_live);
+    assert_eq!(reopened.merkle_root_at_commit(live).unwrap(), expected_live);
+
+    // Case B: a legacy missing-page orphan commit (whose parents are valid,
+    // also tolerated by read-only VerMap::open) must not be restored from a
+    // disposable cache, serve orphaned keys, or break live branch queries.
+    let mut proof = VerMapWithProof::<u32, u32, T>::new();
+    let main = proof.map().main_branch();
+    proof.map_mut().insert(main, &1, &10).unwrap();
+    let live = proof.map_mut().commit(main).unwrap();
+    let expected_live = T::from_entries(proof.map().at(live).unwrap().raw_iter())
+        .unwrap()
+        .root_hash();
+    let side = proof.map_mut().create_branch("side", main).unwrap();
+    proof.map_mut().insert(side, &2, &20).unwrap();
+    let orphan = proof.map_mut().commit(side).unwrap();
+    let orphan_root = proof.map().get_commit(orphan).unwrap().root;
+    proof.save_cache(orphan).unwrap();
+
+    let mut map = proof.map_mut().clone();
+    std::mem::swap(&mut map, proof.map_mut());
+    drop(proof);
+    let mut batch = map.tree.nodes.batch();
+    batch.remove(row(HEAD, side.raw()));
+    batch.remove(object_key(orphan_root));
+    batch.commit_sync().unwrap();
+
+    let mut reopened = VerMapWithProof::<u32, u32, T>::from_map(map);
+    let empty_root = T::default().root_hash();
+    let proof_before_sync = reopened.prove_key(&2).unwrap();
+    assert!(
+        VerMapWithProof::<u32, u32, T>::verify_key_proof(
+            &empty_root,
+            &2,
+            &proof_before_sync
+        )
+        .unwrap()
+    );
+    assert_eq!(reopened.merkle_root(main).unwrap(), expected_live);
+    assert_eq!(reopened.merkle_root_at_commit(live).unwrap(), expected_live);
+}
+
+#[test]
+fn from_map_ignores_disposable_cache_for_unreachable_orphan_commits() {
+    orphan_commit_cache_ignored::<super::MptCalc>();
+    orphan_commit_cache_ignored::<super::SmtCalc>();
+}

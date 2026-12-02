@@ -162,9 +162,8 @@ where
                 let commit = CommitId::from_raw(checkpoint.commit);
                 (checkpoint.map == id
                     && checkpoint.universe == map.namespace().universe_id()
-                    && map
-                        .get_commit(commit)
-                        .is_some_and(|c| c.root == checkpoint.tree_root))
+                    && map.reachable_commit_root(commit).ok().flatten()
+                        == Some(checkpoint.tree_root))
                 .then_some((trie, commit, checkpoint.tree_root))
             });
         let (committed_trie, sync_commit, working_root) = restored
