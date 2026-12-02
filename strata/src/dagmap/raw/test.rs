@@ -1553,3 +1553,98 @@ fn destroy_subtree_never_unlinks_parent_before_wiping_edges_and_marking_destroye
     assert_eq!(child.meta().unwrap().state, State::Destroyed);
     assert!(child.is_dead());
 }
+
+#[test]
+fn intermediate_marked_resume_clears_edges_bottom_up_across_every_cut() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for cut in 0..8 {
+        let mut root = DagMapRaw::new(None);
+        root.insert("k0", "v0");
+        let mut n1 = DagMapRaw::new(Some(&mut root));
+        n1.insert("k1", "v1");
+        let mut n2 = DagMapRaw::new(Some(&mut n1));
+        n2.insert("k2", "v2");
+        let mut n3 = DagMapRaw::new(Some(&mut n2));
+        n3.insert("k3", "v3");
+        let mut n4 = DagMapRaw::new(Some(&mut n3));
+        n4.insert("k4", "v4");
+        let mut survivor = DagMapRaw::new(Some(&mut n4));
+        survivor.insert("survivor", "ok");
+
+        // Mark all 4 consumed nodes (n1..=n4) while keeping their DATA and
+        // discovery EDGE rows intact, simulating a crash right after fold_and_mark.
+        prepare_marked_clear(&mut n4);
+
+        // Resume from intermediate marked node `n2`, cutting clear_line at `cut`.
+        let n2_resume = n2.open(n2.id()).unwrap();
+        CLEAR_STEPS_LEFT.with(|steps| steps.set(Some(cut)));
+        let interrupted = catch_unwind(AssertUnwindSafe(|| n2_resume.prune()));
+        CLEAR_STEPS_LEFT.with(|steps| steps.set(None));
+        assert!(interrupted.is_err(), "cut {cut} was not reached");
+
+        // Retry from `n2`: every consumed node (including deeper marked
+        // descendants `n3` and `n4`) must converge to dead and childless.
+        let recovered = n2.open(n2.id()).unwrap().prune().unwrap();
+        assert_eq!(recovered.id(), root.id());
+        for (label, node) in [("n1", &n1), ("n2", &n2), ("n3", &n3), ("n4", &n4)] {
+            assert!(
+                node.no_children(),
+                "cut {cut}: {label} retained stale discovery edges after retry"
+            );
+            assert!(
+                node.is_dead(),
+                "cut {cut}: {label} was not dead after retry"
+            );
+            assert!(
+                node.store.range(DATA..END).next().is_none(),
+                "cut {cut}: {label} retained data rows after retry"
+            );
+        }
+        assert_eq!(
+            recovered.child_ids(),
+            [recovered.child_id(&survivor).unwrap()]
+        );
+        for (k, v) in [
+            ("k0", b"v0".as_slice()),
+            ("k1", b"v1".as_slice()),
+            ("k2", b"v2".as_slice()),
+            ("k3", b"v3".as_slice()),
+            ("k4", b"v4".as_slice()),
+        ] {
+            assert_eq!(recovered.get(k).as_deref(), Some(v));
+            assert_eq!(survivor.get(k).as_deref(), Some(v));
+        }
+        assert_eq!(survivor.get("survivor").as_deref(), Some(b"ok".as_slice()));
+    }
+}
+
+#[test]
+fn intermediate_marked_resume_handles_deep_chain_without_stack_overflow() {
+    let depth = 1_500usize;
+    let mut nodes = Vec::with_capacity(depth + 1);
+    nodes.push(DagMapRaw::new(None));
+    nodes[0].insert("base", "0");
+    for i in 1..=depth {
+        let mut child = DagMapRaw::new(nodes.last_mut());
+        if i % 500 == 0 {
+            child.insert(format!("k{i}"), format!("v{i}"));
+        }
+        nodes.push(child);
+    }
+    let head = nodes.last_mut().unwrap();
+    let survivor = DagMapRaw::new(Some(head));
+    prepare_marked_clear(head);
+
+    let mid = nodes[depth / 2].open(nodes[depth / 2].id()).unwrap();
+    let recovered = mid.prune().unwrap();
+    assert_eq!(recovered.id(), nodes[0].id());
+    assert_eq!(
+        recovered.child_ids(),
+        [recovered.child_id(&survivor).unwrap()]
+    );
+    assert!(nodes[1].is_dead() && nodes[1].no_children());
+    assert!(nodes[depth / 2].is_dead() && nodes[depth / 2].no_children());
+    assert!(nodes[depth].is_dead() && nodes[depth].no_children());
+    assert_eq!(recovered.get("k1500").as_deref(), Some(b"v1500".as_slice()));
+}

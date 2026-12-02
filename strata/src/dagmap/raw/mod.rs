@@ -13,7 +13,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::{Deref, DerefMut},
     result::Result as StdResult,
 };
@@ -971,7 +971,47 @@ impl DagMapRaw {
             #[cfg(test)]
             test::after_clear_step();
         }
-        for node in line.iter_mut() {
+        // Clear discovery edges bottom-up (children before parents) so an
+        // interruption on a resumed intermediate node cannot sever discovery
+        // paths to deeper marked descendants while their EDGE rows remain.
+        let id_to_idx: HashMap<u64, usize> = line
+            .iter()
+            .enumerate()
+            .map(|(idx, node)| (node.id(), idx))
+            .collect();
+        let mut parent_of = vec![None; line.len()];
+        let mut child_count = vec![0usize; line.len()];
+        for (idx, node) in line.iter().enumerate() {
+            if let Some(owner) = node.meta()?.state.owner()
+                && let Some(&parent) = id_to_idx.get(&owner.map)
+                && parent != idx
+            {
+                parent_of[idx] = Some(parent);
+                child_count[parent] += 1;
+            }
+        }
+        let mut ready: VecDeque<usize> = (0..line.len())
+            .filter(|&idx| child_count[idx] == 0)
+            .collect();
+        let mut edge_order = Vec::with_capacity(line.len());
+        while let Some(idx) = ready.pop_front() {
+            edge_order.push(idx);
+            if let Some(parent) = parent_of[idx] {
+                child_count[parent] -= 1;
+                if child_count[parent] == 0 {
+                    ready.push_back(parent);
+                }
+            }
+        }
+        if edge_order.len() < line.len() {
+            for (idx, &remaining) in child_count.iter().enumerate() {
+                if remaining > 0 {
+                    edge_order.push(idx);
+                }
+            }
+        }
+        for idx in edge_order {
+            let node = &mut line[idx];
             let mut batch = node.store.batch();
             batch.delete_range(&EDGE, &DATA);
             batch.commit()?;
