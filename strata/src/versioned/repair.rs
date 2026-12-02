@@ -198,14 +198,14 @@ impl<K, V> VerMap<K, V> {
         for tag in [RETIRED, STAGE] {
             let mut anchors = self.try_tag_range(tag)?;
             while let Some((k, _)) = anchors.try_step_next()? {
-                let id = record_id(k)?;
+                record_id(k)?;
                 has_anchors = true;
-                if tag != RETIRED || !self.tree.keep_pin_marker(id) {
-                    edits.rows.insert(k.to_vec(), None);
-                }
             }
         }
-        if writable && self.tree.is_shared_runtime() {
+        if writable {
+            // Trade every removed orphan commit's non-live root for a durable
+            // `[0x05]` RETIRED anchor so an interrupted repair cannot hide its
+            // pages behind a subsequent `[0x07]` REFS checkpoint.
             for zroot in orphan_roots {
                 if !live_roots.contains(&zroot) {
                     edits
@@ -215,8 +215,12 @@ impl<K, V> VerMap<K, V> {
             }
         }
         // A checkpoint covers the reachable graph. Removing orphan commit
-        // rows also requires finding their unpinned pages in the object store.
-        let cached = if deep || has_anchors || (writable && removed_commits > 0) {
+        // rows or finishing an interrupted sweep also requires finding
+        // unpinned pages in the object store.
+        let cached = if deep
+            || has_anchors
+            || (writable && (removed_commits > 0 || self.tree.has_pending_sweep()))
+        {
             None
         } else if let Some(bytes) =
             self.tree.nodes.try_get_with(REFS, |raw| Ok(raw.to_vec()))?
@@ -238,6 +242,9 @@ impl<K, V> VerMap<K, V> {
             }
             (refs.len(), Some(refs))
         };
+        if writable && recount.is_some() {
+            self.tree.mark_sweep_pending();
+        }
         if writable && !edits.rows.is_empty() {
             let generation = edits.advance_header(hdr, self.tree.next_id())?;
             self.tree.publish_repair_rows(edits.rows, generation)?;
@@ -271,6 +278,9 @@ impl<K, V> VerMap<K, V> {
     /// Durably checkpoints the current reference graph for fast reopening.
     pub fn flush(&mut self) -> Result<()> {
         self.ensure_writable("version store checkpoint")?;
+        if self.tree.has_pending_sweep() {
+            self.recover(false)?;
+        }
         self.tree.ensure_healthy_refs()?;
         let hdr = Header::get(&self.tree.nodes)?;
         let bytes = self.tree.ref_checkpoint(hdr.generation)?;

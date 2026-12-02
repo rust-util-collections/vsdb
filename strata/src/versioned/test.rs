@@ -4960,12 +4960,22 @@ type PublicationHook = Box<dyn FnOnce() -> crate::Result<()>>;
 thread_local! {
     static PUBLICATION_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
     static AFTER_PUBLICATION_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
+    static AFTER_SWEEP_CHUNK_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
+    static BEFORE_ANCHOR_SWEEP_HOOK: std::cell::RefCell<Option<PublicationHook>>=const{std::cell::RefCell::new(None)};
 }
 pub(crate) fn before_tree_publication() -> crate::Result<()> {
     PUBLICATION_HOOK.take().map_or(Ok(()), |hook| hook())
 }
 pub(crate) fn after_tree_publication() -> crate::Result<()> {
     AFTER_PUBLICATION_HOOK.take().map_or(Ok(()), |hook| hook())
+}
+pub(crate) fn after_sweep_chunk() -> crate::Result<()> {
+    AFTER_SWEEP_CHUNK_HOOK.take().map_or(Ok(()), |hook| hook())
+}
+pub(crate) fn before_anchor_sweep() -> crate::Result<()> {
+    BEFORE_ANCHOR_SWEEP_HOOK
+        .take()
+        .map_or(Ok(()), |hook| hook())
 }
 thread_local! {
     static STAGED_CLEANUP_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -7142,4 +7152,434 @@ fn re_pinned_retired_anchor_is_reclaimed_after_snapshot_drop() {
         );
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_recovery_preserves_stage_and_retired_anchors_until_sweep_commits() {
+    use crate::basic::persistent_btree::object_key;
+
+    for tag in [super::store::STAGE, super::store::RETIRED] {
+        let mut map = VerMap::<u32, u32>::new();
+        let main = map.main_branch();
+        map.insert(main, &1, &10).unwrap();
+        map.commit(main).unwrap();
+
+        // Create a retired working root whose page bytes we will re-seed as an
+        // unreachable orphan object guarded only by `tag`.
+        map.insert(main, &9, &90).unwrap();
+        let orphan_root = map.get_branch(main).unwrap().dirty_root;
+        let orphan_key = object_key(orphan_root);
+        let orphan_bytes = map.tree.nodes.get(orphan_key).unwrap();
+        map.discard(main).unwrap();
+        assert!(!map.tree.nodes.contains_key(orphan_key));
+
+        // Pin a commit on a side branch, then delete the branch so its root
+        // is reachable only through the live snapshot pin.
+        let side = map.create_branch("side", main).unwrap();
+        map.insert(side, &2, &20).unwrap();
+        let side_commit = map.commit(side).unwrap();
+        let pinned_root = map.get_commit(side_commit).unwrap().root;
+        let snap = map.at(side_commit).unwrap();
+        map.delete_branch(side).unwrap();
+        let id = map.save_meta().unwrap();
+
+        // Seed the orphan page + recovery anchor and remove the pinned root
+        // page so `required_node_refs(&live_roots)` succeeds while
+        // `finish_ref_counts` fails when walking `refs.pins`.
+        let anchor_key = row(tag, orphan_root);
+        let mut batch = map.tree.nodes.batch();
+        batch.insert(orphan_key, &orphan_bytes);
+        batch.insert(anchor_key, []);
+        batch.remove(object_key(pinned_root));
+        batch.commit_sync().unwrap();
+
+        assert!(matches!(
+            map.verify_and_gc(),
+            Err(VsdbError::Corrupt { .. })
+        ));
+        assert!(
+            map.tree.nodes.contains_key(anchor_key),
+            "tag {tag}: recovery deleted anchor before dead-object sweep committed"
+        );
+        assert!(map.tree.nodes.contains_key(orphan_key));
+
+        // Drop the broken snapshot, write a REFS checkpoint, and reopen.
+        // Without the anchor, reopen takes the REFS fast path and leaks orphan_key.
+        drop(snap);
+        map.flush().unwrap();
+        map.close().unwrap();
+
+        let reopened = VerMap::<u32, u32>::from_meta(id).unwrap();
+        assert!(
+            !reopened.tree.nodes.contains_key(orphan_key),
+            "tag {tag}: orphan page leaked across flush and reopen"
+        );
+        assert!(
+            !reopened.tree.nodes.contains_key(anchor_key),
+            "tag {tag}: recovery anchor remained after reopen sweep"
+        );
+        assert_eq!(reopened.get(main, &1).unwrap(), Some(10));
+    }
+}
+
+#[test]
+fn non_shared_interrupted_orphan_repair_keeps_retired_anchor_across_flush() {
+    use crate::basic::persistent_btree::object_key;
+
+    let (mut map, live, orphan) = map_with_unreachable_commit();
+    let id = map.save_meta().unwrap();
+    let main = map.main_branch();
+    let orphan_root = map.get_commit(orphan).unwrap().root;
+    let orphan_key = object_key(orphan_root);
+    let retired_key = row(super::store::RETIRED, orphan_root);
+
+    AFTER_PUBLICATION_HOOK.set(Some(Box::new(|| {
+        Err(VsdbError::Io(std::io::Error::other(
+            "interrupted after synchronous repair batch on unique runtime",
+        )))
+    })));
+    assert!(matches!(map.verify_and_gc(), Err(VsdbError::Io(_))));
+    assert!(map.get_commit(orphan).is_none());
+    assert!(
+        map.tree.nodes.contains_key(retired_key),
+        "non-shared orphan repair omitted RETIRED anchor"
+    );
+    assert!(map.tree.nodes.contains_key(orphan_key));
+
+    // Flush (writing REFS) and reopen: orphan_key must be reclaimed, not hidden
+    // behind the checkpoint.
+    map.flush().unwrap();
+    map.close().unwrap();
+
+    let reopened = VerMap::<u32, u32>::from_meta(id).unwrap();
+    assert!(!reopened.tree.nodes.contains_key(orphan_key));
+    assert!(!reopened.tree.nodes.contains_key(retired_key));
+    assert_eq!(reopened.get(main, &1).unwrap(), Some(10));
+    assert_eq!(reopened.at(live).unwrap().get(&1), Some(10));
+}
+
+#[test]
+fn interrupted_repair_followed_by_close_still_reclaims_orphans_and_anchors() {
+    use super::store::{RETIRED, STAGE};
+    use crate::basic::persistent_btree::{BLOB, object_key};
+    use std::io;
+
+    // Case 1: unique-runtime orphan commit repair interrupted after the
+    // synchronous catalog batch, followed by clean close() and reopen.
+    {
+        let (mut map, live, orphan) = map_with_unreachable_commit();
+        let id = map.save_meta().unwrap();
+        let orphan_root = map.get_commit(orphan).unwrap().root;
+        let orphan_page = object_key(orphan_root);
+        AFTER_PUBLICATION_HOOK.set(Some(Box::new(|| {
+            Err(VsdbError::Io(io::Error::other(
+                "interrupted after synchronous repair batch",
+            )))
+        })));
+        assert!(matches!(map.verify_and_gc(), Err(VsdbError::Io(_))));
+        assert!(map.get_commit(orphan).is_none());
+        assert!(map.tree.nodes.contains_key(orphan_page));
+
+        map.close().unwrap();
+
+        let reopened = VerMap::<u32, u32>::from_meta(id).unwrap();
+        assert!(!reopened.tree.nodes.contains_key(orphan_page));
+        assert!(!reopened.tree.nodes.contains_key(row(RETIRED, orphan_root)));
+        assert_eq!(reopened.at(live).unwrap().get(&1), Some(10));
+    }
+
+    // Case 2: unpinned [0x06] STAGE anchor with unreachable object interrupted
+    // during repair, followed by clean close() and reopen.
+    {
+        let mut map = VerMap::<u32, Vec<u8>>::new();
+        let main = map.main_branch();
+        map.insert(main, &1, &vec![0xaa; 32]).unwrap();
+        let live = map.commit(main).unwrap();
+        let id = map.save_meta().unwrap();
+
+        let orphan_blob = BLOB | map.tree.next_id();
+        let mut hdr = Header::get(&map.tree.nodes).unwrap();
+        hdr.next_id = map.tree.next_id() + 1;
+        let mut batch = map.tree.nodes.batch();
+        batch.insert(HEADER, hdr.bytes());
+        batch.insert(object_key(orphan_blob), vec![0xee; 2048]);
+        batch.insert(row(STAGE, orphan_blob), []);
+        batch.commit_sync().unwrap();
+
+        // Also plant an orphan commit so publish_repair_rows runs and can be
+        // interrupted via AFTER_PUBLICATION_HOOK.
+        let side = map.create_branch("side", main).unwrap();
+        map.insert(side, &2, &vec![0xbb; 2048]).unwrap();
+        let orphan = map.commit(side).unwrap();
+        let orphan_root = map.get_commit(orphan).unwrap().root;
+        map.tree.nodes.remove(row(HEAD, side.raw()));
+        map.tree.nodes.try_sync_wal().unwrap();
+
+        AFTER_PUBLICATION_HOOK.set(Some(Box::new(|| {
+            Err(VsdbError::Io(io::Error::other(
+                "interrupted before object sweep",
+            )))
+        })));
+        assert!(matches!(map.verify_and_gc(), Err(VsdbError::Io(_))));
+
+        map.close().unwrap();
+
+        let reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+        assert!(!reopened.tree.nodes.contains_key(object_key(orphan_blob)));
+        assert!(!reopened.tree.nodes.contains_key(object_key(orphan_root)));
+        assert_eq!(reopened.records(STAGE).count(), 0);
+        assert_eq!(reopened.records(RETIRED).count(), 0);
+        assert_eq!(reopened.records(0x12).count(), 0);
+        assert_eq!(reopened.at(live).unwrap().get(&1), Some(vec![0xaa; 32]));
+    }
+}
+
+#[test]
+fn finish_ref_counts_commits_all_dead_object_chunks_before_deleting_anchors() {
+    use crate::basic::persistent_btree::{BLOB, object_key};
+
+    let mut map = VerMap::<u32, u32>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &10).unwrap();
+    map.commit(main).unwrap();
+    let id = map.save_meta().unwrap();
+
+    // Seed 8,200 unreachable blobs (> 1 chunk of 8,192) plus both STAGE and
+    // unpinned RETIRED anchors and an ambiguous_staged range.
+    let start = map.tree.next_id();
+    let count = 8_200u64;
+    let end = start + count;
+    let stage_id = BLOB | start;
+    let retired_id = BLOB | (start + 1);
+    let stage_key = row(super::store::STAGE, stage_id);
+    let retired_key = row(super::store::RETIRED, retired_id);
+    let last_blob_key = object_key(BLOB | (end - 1));
+
+    let mut hdr = super::store::Header::get(&map.tree.nodes).unwrap();
+    hdr.next_id = end;
+    {
+        let mut batch = map.tree.nodes.batch();
+        batch.insert(super::store::HEADER, hdr.bytes());
+        batch.insert(stage_key, []);
+        batch.insert(retired_key, []);
+        for serial in start..end {
+            batch.insert(object_key(BLOB | serial), [0x5au8; 8]);
+        }
+        batch.commit_sync().unwrap();
+    }
+    map.tree.defer_ambiguous_staged(vec![stage_id], start, end);
+
+    // Interrupt right after the first 8,192-key dead-object chunk commits.
+    // Both anchors must still exist on disk while chunk 2's objects remain,
+    // and `ambiguous_staged` must remain intact.
+    let reader = map.tree.nodes.reader();
+    AFTER_SWEEP_CHUNK_HOOK.set(Some(Box::new(move || {
+        let view = reader.read_view();
+        assert!(
+            view.contains_key(stage_key),
+            "STAGE anchor was deleted before all dead object chunks committed"
+        );
+        assert!(
+            view.contains_key(retired_key),
+            "RETIRED anchor was deleted before all dead object chunks committed"
+        );
+        assert!(
+            view.contains_key(last_blob_key),
+            "expected remaining objects in second chunk"
+        );
+        Err(VsdbError::Io(std::io::Error::other(
+            "interrupted between dead-object sweep chunks",
+        )))
+    })));
+    assert!(matches!(map.verify_and_gc(), Err(VsdbError::Io(_))));
+    assert!(map.tree.nodes.contains_key(stage_key));
+    assert!(map.tree.nodes.contains_key(retired_key));
+    assert!(map.tree.nodes.contains_key(last_blob_key));
+    assert!(
+        map.tree.has_ambiguous_staged(),
+        "ambiguous_staged must not clear before dead-object chunks commit"
+    );
+
+    // Reopening sees the surviving anchors, finishes sweeping the remaining
+    // objects, and only then removes both anchors.
+    drop(map);
+    let reopened = VerMap::<u32, u32>::from_meta(id).unwrap();
+    assert!(!reopened.tree.has_ambiguous_staged());
+    assert_eq!(reopened.records(0x12).count(), 0);
+    assert_eq!(reopened.records(super::store::STAGE).count(), 0);
+    assert_eq!(reopened.records(super::store::RETIRED).count(), 0);
+    assert_eq!(reopened.get(main, &1).unwrap(), Some(10));
+}
+
+#[test]
+fn interrupted_multi_chunk_sweep_keeps_retired_root_for_in_process_flush_recovery() {
+    use crate::basic::persistent_btree::{CLASS_MASK, object_key};
+
+    let mut map = VerMap::<u32, Vec<u8>>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &vec![1u8; 8]).unwrap();
+    map.commit(main).unwrap();
+
+    // Build an orphaned commit whose retired tree spans more than one 8,192-key
+    // sweep chunk (internal root + BLOB_LEAF pages + 8,300 >1KiB value blobs).
+    let side = map.create_branch("side", main).unwrap();
+    let payload = vec![0x5au8; 1025];
+    map.bulk_load(side, (0..8_300u32).map(|k| (k, payload.clone())))
+        .unwrap();
+    let c_side = map.commit(side).unwrap();
+    let zroot = map.get_commit(c_side).unwrap().root;
+    assert_eq!(zroot & CLASS_MASK, 0);
+    let zroot_key = object_key(zroot);
+    let retired_key = row(super::store::RETIRED, zroot);
+    let id = map.save_meta().unwrap();
+
+    // Orphan `c_side` with an empty `refs.deferred` queue so `verify_and_gc()`
+    // publishes `row(RETIRED, zroot)` and sweeps `zroot`'s subtree in chunks.
+    map.tree.nodes.remove(row(HEAD, side.raw()));
+    map.tree.nodes.try_sync_wal().unwrap();
+
+    AFTER_SWEEP_CHUNK_HOOK.set(Some(Box::new(|| {
+        Err(VsdbError::Io(std::io::Error::other(
+            "interrupted after first dead-object chunk",
+        )))
+    })));
+    assert!(matches!(map.verify_and_gc(), Err(VsdbError::Io(_))));
+    assert!(map.tree.nodes.contains_key(retired_key));
+    assert!(
+        map.tree.nodes.contains_key(zroot_key),
+        "chunk 1 deleted retired root {zroot} before its descendants finished sweeping"
+    );
+    assert!(map.records(0x12).next().is_some());
+
+    // Recovering in-process via close() -> flush() finishes the pending sweep,
+    // deletes all remaining chunk-2 objects alongside the RETIRED anchor, and
+    // leaves zero leaked blobs after reopen.
+    map.close().unwrap();
+
+    let reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert_eq!(
+        reopened.records(0x12).count(),
+        0,
+        "interrupted multi-chunk sweep leaked surviving blobs across in-process flush/close"
+    );
+    assert_eq!(reopened.records(super::store::RETIRED).count(), 0);
+    assert_eq!(reopened.get(main, &1).unwrap(), Some(vec![1u8; 8]));
+}
+
+/// The `ambiguous_staged` request and `sweep_pending` state must survive a
+/// failed dead-anchor sweep (even across an intervening working edit that
+/// restores visible refs); otherwise `close()` writes a checkpoint over durable
+/// `[0x06]` rows and forces later opens off the `[0x07]` REFS fast path.
+#[test]
+fn failed_anchor_sweep_preserves_ambiguous_staged_until_recovery() {
+    let mut map = VerMap::<u32, Vec<u8>>::new();
+    let main = map.main_branch();
+    map.insert(main, &0, &vec![7]).unwrap();
+    let c0 = map.commit(main).unwrap();
+    let id = map.save_meta().unwrap();
+
+    // Make the restore that follows the failed staged cleanup abort, so the
+    // `ambiguous_staged` request and the durable `[0x06]` anchors survive the
+    // abandoned bulk load.
+    let bad_commit = super::store::row(COMMIT, 999_999);
+    map.tree.nodes.insert(&bad_commit, [0xff; 3]);
+    fail_next_staged_cleanup();
+    let input = (0..1_100)
+        .map(|i| (i, vec![i as u8; 16_384]))
+        .chain([(0, vec![99])]);
+    assert!(matches!(
+        map.bulk_load(main, input),
+        Err(VsdbError::InvalidConfig { .. })
+    ));
+    map.tree.nodes.remove(&bad_commit);
+    assert!(map.records(super::store::STAGE).next().is_some());
+    assert!(map.tree.has_ambiguous_staged());
+
+    // Interrupt the dead-anchor commit that follows the dead-object chunks.
+    BEFORE_ANCHOR_SWEEP_HOOK.set(Some(Box::new(|| {
+        Err(VsdbError::Io(std::io::Error::other(
+            "interrupted before the dead-anchor sweep",
+        )))
+    })));
+    assert!(matches!(map.verify_and_gc(), Err(VsdbError::Io(_))));
+    assert!(
+        map.tree.has_ambiguous_staged(),
+        "ambiguous_staged was cleared before the STAGE anchors were swept"
+    );
+    assert!(map.tree.has_pending_sweep());
+    assert!(map.records(super::store::STAGE).next().is_some());
+
+    // An intervening working edit triggers `restore_visible_refs()`, which must
+    // preserve `sweep_pending` and `ambiguous_staged` until `close()` finishes
+    // the full recovery sweep and writes a clean checkpoint.
+    map.insert(main, &1, &vec![8]).unwrap();
+    assert!(map.tree.has_ambiguous_staged());
+    assert!(map.tree.has_pending_sweep());
+
+    let raw_reader = map.tree.nodes.reader();
+    map.close().unwrap();
+    let view = raw_reader.read_view();
+    let mut stages = view
+        .try_range(
+            [super::store::STAGE].as_slice()..[super::store::STAGE + 1].as_slice(),
+        )
+        .unwrap();
+    let mut remaining = 0;
+    while stages.try_step_next().unwrap().is_some() {
+        remaining += 1;
+    }
+    assert_eq!(
+        remaining, 0,
+        "close() wrote a checkpoint while STAGE anchors remained on disk"
+    );
+    let checkpoint = raw_reader
+        .get(super::store::REFS)
+        .expect("close() must write a REFS checkpoint");
+    let header = raw_reader.get(super::store::HEADER).unwrap();
+    let generation = u64::from_le_bytes(header[33..41].try_into().unwrap());
+    assert_eq!(
+        u64::from_le_bytes(checkpoint[..8].try_into().unwrap()),
+        generation,
+        "checkpoint generation must match the header"
+    );
+
+    let reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert_eq!(reopened.records(super::store::STAGE).count(), 0);
+    assert_eq!(reopened.records(super::store::RETIRED).count(), 0);
+    assert_eq!(reopened.get(main, &0).unwrap(), Some(vec![7]));
+    assert_eq!(reopened.get(main, &1).unwrap(), Some(vec![8]));
+    assert_eq!(reopened.at(c0).unwrap().get(&0), Some(vec![7]));
+}
+
+#[test]
+fn flush_with_pending_sweep_bypasses_matching_refs_checkpoint() {
+    use crate::basic::persistent_btree::{BLOB, object_key};
+
+    let mut map = VerMap::<u32, Vec<u8>>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &vec![0xaa; 32]).unwrap();
+    map.commit(main).unwrap();
+    let id = map.save_meta().unwrap();
+    map.flush().unwrap();
+
+    // Plant an unanchored unreachable blob while `[0x07] REFS` still matches
+    // `hdr.generation`, and mark a pending sweep (as left by an interrupted
+    // `finish_ref_counts` with no remaining anchors).
+    let orphan_blob = BLOB | map.tree.next_id();
+    let mut hdr = Header::get(&map.tree.nodes).unwrap();
+    hdr.next_id = map.tree.next_id() + 1;
+    let mut batch = map.tree.nodes.batch();
+    batch.insert(HEADER, hdr.bytes());
+    batch.insert(object_key(orphan_blob), vec![0xee; 2048]);
+    batch.commit_sync().unwrap();
+    map.tree.mark_sweep_pending();
+
+    map.flush().unwrap();
+    assert!(!map.tree.has_pending_sweep());
+    assert!(!map.tree.nodes.contains_key(object_key(orphan_blob)));
+
+    map.close().unwrap();
+    let reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert!(!reopened.tree.nodes.contains_key(object_key(orphan_blob)));
+    assert_eq!(reopened.get(main, &1).unwrap(), Some(vec![0xaa; 32]));
 }

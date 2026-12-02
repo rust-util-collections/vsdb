@@ -80,6 +80,7 @@ impl PersistentBTree {
                 deferred: Some(Vec::new()),
                 ready: true,
                 poisoned: false,
+                sweep_pending: false,
                 epoch: 0,
                 ambiguous_staged: Vec::new(),
             },
@@ -382,6 +383,7 @@ impl PersistentBTree {
             zombies: HashSet::new(),
             ready: true,
             poisoned: false,
+            sweep_pending: false,
             epoch: 0,
             ambiguous_staged: Vec::new(),
             pins: HashMap::new(),
@@ -524,16 +526,6 @@ impl PersistentBTree {
 }
 
 impl PersistentBTree {
-    pub(crate) fn keep_pin_marker(&self, id: NodeId) -> bool {
-        let mut refs = self.runtime.refs.lock();
-        if refs.pins.contains_key(&id) {
-            refs.zombies.insert(id);
-            true
-        } else {
-            false
-        }
-    }
-
     pub(crate) fn verify_pages(&self, counts: &HashMap<NodeId, NodeRef>) -> Result<()> {
         struct Span {
             height: u32,
@@ -692,7 +684,7 @@ impl TreeRuntime {
         for zroot in retired_on_disk {
             if refs.pins.contains_key(&zroot) {
                 new_zombies.insert(zroot);
-            } else {
+            } else if !refs.sweep_pending {
                 collect_unowned_subtree(
                     &view,
                     &counts,
@@ -705,16 +697,17 @@ impl TreeRuntime {
             }
         }
 
-        let live_counts: HashMap<NodeId, u32> =
-            counts.iter().map(|(&id, v)| (id, v.ref_count)).collect();
-        for (staged, start, end) in &refs.ambiguous_staged {
-            let (deferred, internal) =
-                collect_unowned_staged(&view, &live_counts, staged, *start, *end)?;
-            extra_deferred.extend(deferred);
-            dead_internal.extend(internal);
+        if !refs.sweep_pending {
+            let live_counts: HashMap<NodeId, u32> =
+                counts.iter().map(|(&id, v)| (id, v.ref_count)).collect();
+            for (staged, start, end) in &refs.ambiguous_staged {
+                let (deferred, internal) =
+                    collect_unowned_staged(&view, &live_counts, staged, *start, *end)?;
+                extra_deferred.extend(deferred);
+                dead_internal.extend(internal);
+            }
+            refs.ambiguous_staged.clear();
         }
-
-        refs.ambiguous_staged.clear();
         if !extra_deferred.is_empty() {
             refs.deferred
                 .get_or_insert_with(Vec::new)

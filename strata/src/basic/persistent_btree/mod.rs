@@ -36,7 +36,7 @@ use crate::{
     },
     versioned::{
         BranchId, Commit, CommitId,
-        store::{BranchHead, HEAD, Header, RETIRED, record_id, row},
+        store::{BranchHead, HEAD, Header, RETIRED, STAGE, record_id, row},
     },
 };
 use parking_lot::Mutex;
@@ -340,6 +340,10 @@ pub(crate) struct RefState {
     zombies: HashSet<NodeId>,
     ready: bool,
     pub(crate) poisoned: bool,
+    /// Set while a writable recovery sweep has unpublished or partial object
+    /// deletions outstanding; cleared only after `finish_ref_counts` finishes
+    /// deleting unreachable objects and recovery anchors.
+    pub(crate) sweep_pending: bool,
     /// Advances on every poisoning and installation. A recount installs its
     /// result only if neither happened since it captured this value.
     epoch: u64,
@@ -1051,6 +1055,7 @@ impl PersistentBTree {
                 deferred: None,
                 ready: false,
                 poisoned: false,
+                sweep_pending: false,
                 epoch: 0,
                 ambiguous_staged: Vec::new(),
             },
@@ -1120,6 +1125,7 @@ impl PersistentBTree {
                 zombies: HashSet::new(),
                 ready: true,
                 poisoned: false,
+                sweep_pending: false,
                 epoch: 0,
                 ambiguous_staged: Vec::new(),
                 pins: HashMap::new(),
@@ -1146,6 +1152,11 @@ impl PersistentBTree {
             .deferred
             .as_ref()
             .map_or(0, Vec::len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_ambiguous_staged(&self) -> bool {
+        !self.runtime.refs.lock().ambiguous_staged.is_empty()
     }
 
     pub(crate) fn get_branch_head(&self, branch: BranchId) -> Result<BranchHead> {
@@ -1197,11 +1208,6 @@ impl PersistentBTree {
     #[inline]
     pub(crate) fn is_publishing(&self) -> bool {
         self.history_sequence() & 1 != 0
-    }
-
-    #[inline]
-    pub(crate) fn is_shared_runtime(&self) -> bool {
-        Arc::strong_count(&self.runtime) > 1
     }
 
     #[inline]
@@ -1946,7 +1952,8 @@ impl PersistentBTree {
             self.stage.is_some() && !self.namespace().is_read_only();
         let mut new_zombies = HashSet::new();
         let mut max_id = 0;
-        let mut dead_keys = Vec::new();
+        let mut dead_objects = Vec::new();
+        let mut dead_anchors = Vec::new();
         let mut dead_internal = Vec::new();
         let mut cursor = self.nodes.try_range(..)?;
         while let Some((k, _)) = cursor.try_step_next()? {
@@ -1955,7 +1962,14 @@ impl PersistentBTree {
                 if refs.pins.contains_key(&id) {
                     new_zombies.insert(id);
                 } else if writable_version_store {
-                    dead_keys.push(k.to_vec());
+                    dead_anchors.push(k.to_vec());
+                }
+                continue;
+            }
+            if self.stage.is_some() && k.first() == Some(&STAGE) {
+                record_id(k)?;
+                if writable_version_store {
+                    dead_anchors.push(k.to_vec());
                 }
                 continue;
             }
@@ -1967,7 +1981,7 @@ impl PersistentBTree {
                 if id & CLASS_MASK == 0 {
                     dead_internal.push(id);
                 }
-                dead_keys.push(k.to_vec());
+                dead_objects.push(k.to_vec());
             }
         }
         drop(cursor);
@@ -1982,24 +1996,75 @@ impl PersistentBTree {
         if self.stage.is_some() {
             refs.replace_zombies(new_zombies);
         }
-        refs.ambiguous_staged.clear();
+        if !writable_version_store {
+            refs.ambiguous_staged.clear();
+        }
         refs.install(new_refs);
         drop(refs);
         for id in dead_internal {
             self.runtime.page_cache.remove(id);
         }
-        if self.stage.is_some() && !self.namespace().is_read_only() {
-            for group in dead_keys.chunks(8192) {
+        if writable_version_store {
+            // Delete unreachable pages and blobs before removing recovery
+            // anchors so an interrupted sweep remains detectable on disk.
+            // Sweep children before parents (every B+ tree edge has a strictly
+            // smaller child serial) so any surviving descendant stays reachable
+            // from its RETIRED root across chunk boundaries.
+            dead_objects
+                .sort_unstable_by_key(|k| object_id(k).map_or(0, |id| id & !CLASS_MASK));
+            for group in dead_objects.chunks(8192) {
                 let mut batch = self.nodes.batch();
                 for key in group {
                     batch.remove(key);
                 }
                 batch.commit_sync()?;
+                #[cfg(test)]
+                crate::versioned::test::after_sweep_chunk()?;
             }
-        } else if !dead_keys.is_empty() {
-            self.nodes.lazy_delete_batch(dead_keys);
+            if !dead_objects.is_empty() {
+                let mut refs = self.runtime.refs.lock();
+                if let Some(deferred) = refs.deferred.as_mut() {
+                    let swept: HashSet<&[u8]> =
+                        dead_objects.iter().map(Vec::as_slice).collect();
+                    deferred.retain(|k| !swept.contains(k.as_slice()));
+                }
+            }
+            if !dead_anchors.is_empty() {
+                #[cfg(test)]
+                crate::versioned::test::before_anchor_sweep()?;
+                for group in dead_anchors.chunks(8192) {
+                    let mut batch = self.nodes.batch();
+                    for key in group {
+                        batch.remove(key);
+                    }
+                    batch.commit_sync()?;
+                }
+            }
+            {
+                let mut refs = self.runtime.refs.lock();
+                if !dead_anchors.is_empty() {
+                    if let Some(deferred) = refs.deferred.as_mut() {
+                        let swept: HashSet<&[u8]> =
+                            dead_anchors.iter().map(Vec::as_slice).collect();
+                        deferred.retain(|k| !swept.contains(k.as_slice()));
+                    }
+                    refs.retain_unpinned_deferred();
+                }
+                refs.ambiguous_staged.clear();
+                refs.sweep_pending = false;
+            }
+        } else if !dead_objects.is_empty() {
+            self.nodes.lazy_delete_batch(dead_objects);
         }
         Ok(())
+    }
+
+    pub(crate) fn mark_sweep_pending(&self) {
+        self.runtime.refs.lock().sweep_pending = true;
+    }
+
+    pub(crate) fn has_pending_sweep(&self) -> bool {
+        self.runtime.refs.lock().sweep_pending
     }
 
     // =================================================================
@@ -2092,6 +2157,7 @@ impl PersistentBTree {
                 zombies: HashSet::new(),
                 ready: refs.ready,
                 poisoned: refs.poisoned,
+                sweep_pending: false,
                 epoch: 0,
                 ambiguous_staged: Vec::new(),
                 pins: HashMap::new(),
