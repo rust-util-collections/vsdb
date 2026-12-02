@@ -890,6 +890,9 @@ impl DagMapRaw {
                     continue;
                 };
                 let state = child.meta()?.state;
+                if matches!(state, State::Destroying(_)) {
+                    continue;
+                }
                 // An earlier release that registered the child on the root
                 // before updating the child's owner left the child live under
                 // its old parent while already linked from the root.

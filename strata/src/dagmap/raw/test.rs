@@ -1379,3 +1379,71 @@ fn fallback_reads_treat_metadata_storage_failures_as_fatal() {
     assert_eq!(grandchild.get("k").as_deref(), Some(b"v".as_slice()));
     assert!(root.child_id(&child).is_some());
 }
+
+#[test]
+fn prune_above_destroying_child_does_not_skip_head_or_fail_on_legacy_descendant() {
+    // Case A: partial legacy mark below an interrupted destroy on an intermediate node.
+    // Once `n2.destroy()` has committed State::Destroying, `n1.prune()` must finish
+    // destroying `n2`'s subtree and prune `n1` cleanly (matching a completed `n2.destroy()`
+    // followed by `n1.prune()`), rather than skipping `n1` via `n3`.
+    let mut root = DagMapRaw::new(None);
+    let mut n1 = DagMapRaw::new(Some(&mut root));
+    let mut n2 = DagMapRaw::new(Some(&mut n1));
+    let mut n3 = DagMapRaw::new(Some(&mut n2));
+    n3.insert("k", "v3");
+    let survivor = DagMapRaw::new(Some(&mut n3));
+    {
+        let (mut line, mut genesis) = n3.open(n3.id()).unwrap().mainline().unwrap();
+        DagMapRaw::fold(&line, &mut genesis).unwrap();
+        line[0].reparent(&mut genesis).unwrap();
+        DagMapRaw::mark(&mut line[..1], root.id()).unwrap();
+    }
+    n1.insert("late", "kept");
+    let mut late_child = DagMapRaw::new(Some(&mut n1));
+    late_child.insert("own", "ok");
+    let mut n2_meta = n2.meta().unwrap();
+    n2_meta.state = State::Destroying(n2_meta.state.owner());
+    n2.set_meta(n2_meta).unwrap();
+
+    let merged = n1.open(n1.id()).unwrap().prune().unwrap();
+    assert_eq!(merged.get("late").as_deref(), Some(b"kept".as_slice()));
+    assert_eq!(late_child.get("own").as_deref(), Some(b"ok".as_slice()));
+    assert_eq!(late_child.get("late").as_deref(), Some(b"kept".as_slice()));
+    assert!(merged.child_id(&late_child).is_some());
+    assert!(n1.is_dead());
+    assert!(n2.is_dead());
+    assert!(n3.is_dead());
+    assert!(survivor.is_dead());
+    assert!(merged.child_id(&n1).is_none());
+
+    // Case B: unmarked legacy fold+reparent below a Destroying child.
+    // Without stopping at State::Destroying, `inspect_below_head` redirects to `n3`,
+    // whose `mainline()` fails with `Corrupt("mainline does not reach a live root")`.
+    let mut root = DagMapRaw::new(None);
+    let mut n1 = DagMapRaw::new(Some(&mut root));
+    let mut n2 = DagMapRaw::new(Some(&mut n1));
+    let mut n3 = DagMapRaw::new(Some(&mut n2));
+    n3.insert("k", "v3");
+    let survivor = DagMapRaw::new(Some(&mut n3));
+    {
+        let (line, mut genesis) = n3.open(n3.id()).unwrap().mainline().unwrap();
+        DagMapRaw::fold(&line, &mut genesis).unwrap();
+        line[0].reparent(&mut genesis).unwrap();
+    }
+    n1.insert("late", "kept");
+    let mut late_child = DagMapRaw::new(Some(&mut n1));
+    late_child.insert("own", "ok");
+    let mut n2_meta = n2.meta().unwrap();
+    n2_meta.state = State::Destroying(n2_meta.state.owner());
+    n2.set_meta(n2_meta).unwrap();
+
+    let merged = n1.open(n1.id()).unwrap().prune().unwrap();
+    assert_eq!(merged.get("late").as_deref(), Some(b"kept".as_slice()));
+    assert_eq!(late_child.get("own").as_deref(), Some(b"ok".as_slice()));
+    assert!(merged.child_id(&late_child).is_some());
+    assert!(n1.is_dead());
+    assert!(n2.is_dead());
+    assert!(n3.is_dead());
+    assert!(survivor.is_dead());
+    assert!(merged.child_id(&n1).is_none());
+}
