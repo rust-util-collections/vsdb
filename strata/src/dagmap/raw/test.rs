@@ -1447,3 +1447,109 @@ fn prune_above_destroying_child_does_not_skip_head_or_fail_on_legacy_descendant(
     assert!(survivor.is_dead());
     assert!(merged.child_id(&n1).is_none());
 }
+
+thread_local! {
+    static FAIL_DESTROY_FINALIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn before_destroy_target_finalize() -> Result<()> {
+    if FAIL_DESTROY_FINALIZE.with(|flag| flag.replace(false)) {
+        return Err(
+            std::io::Error::other("injected DAG destroy finalize failure").into(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn destroy_subtree_never_unlinks_parent_before_wiping_edges_and_marking_destroyed() {
+    // Retry via parent and retry via target must both converge with zero
+    // window where `parent` is unlinked while `target` still has edges or
+    // remains in `State::Destroying`.
+    for retry_via_parent in [true, false] {
+        let mut root = DagMapRaw::new(None);
+        root.insert("r", "0");
+        let mut target = DagMapRaw::new(Some(&mut root));
+        target.insert("t", "1");
+        let mut leaf = DagMapRaw::new(Some(&mut target));
+        leaf.insert("l", "2");
+        let target_token = root.child_id(&target).expect("target linked to root");
+
+        FAIL_DESTROY_FINALIZE.with(|flag| flag.set(true));
+        assert!(matches!(target.destroy_subtree(), Err(VsdbError::Io(_))));
+
+        // At the phase boundary before finalization:
+        // - leaf is already Destroyed and childless;
+        // - target's EDGE..DATA are already wiped (no_children());
+        // - root STILL links to target so a retry from root can find it!
+        assert!(leaf.is_dead() && leaf.no_children());
+        assert!(
+            target.no_children(),
+            "target retained EDGE rows at destroy finalize boundary"
+        );
+        assert_eq!(
+            root.child_id(&target),
+            Some(target_token.clone()),
+            "parent unlinked target before target transitioned atomically to State::Destroyed"
+        );
+        assert!(matches!(
+            target.meta().unwrap().state,
+            State::Destroying(Some(_))
+        ));
+
+        if retry_via_parent {
+            root.prune_children_include(&[target_token]);
+        } else {
+            target.destroy();
+        }
+        assert!(root.child_id(&target).is_none());
+        assert!(root.no_children());
+        assert_eq!(target.meta().unwrap().state, State::Destroyed);
+        assert!(target.no_children());
+        assert!(target.is_dead());
+        assert_eq!(root.get("r").as_deref(), Some(b"0".as_slice()));
+    }
+
+    // Preserving `State::Clearing` across an interrupted destroy: wiping
+    // edges and unlinking `parent` must never overwrite `Clearing` with
+    // `Destroyed`, so a subsequent `prune()` still recovers `genesis`.
+    let (root, mut mid, mut head) = build_prune_fixture();
+    let survivor = DagMapRaw::new(Some(&mut head));
+    prepare_marked_clear(&mut head);
+    FAIL_DESTROY_FINALIZE.with(|flag| flag.set(true));
+    assert!(matches!(mid.destroy_subtree(), Err(VsdbError::Io(_))));
+    assert!(mid.no_children());
+    assert!(root.child_id(&mid).is_some());
+    assert!(matches!(mid.meta().unwrap().state, State::Clearing { .. }));
+    mid.destroy();
+    assert!(root.child_id(&mid).is_none());
+    assert!(matches!(mid.meta().unwrap().state, State::Clearing { .. }));
+    assert!(mid.is_dead());
+    assert!(head.is_dead());
+    let recovered = head.prune().unwrap();
+    assert_eq!(recovered.id(), root.id());
+    assert_merged_view(&recovered);
+    assert_merged_view(&survivor);
+
+    // Unowned root and already-unlinked retry still transition cleanly to
+    // `State::Destroyed`.
+    let mut solo = DagMapRaw::new(None);
+    solo.insert("k", "v");
+    FAIL_DESTROY_FINALIZE.with(|flag| flag.set(true));
+    assert!(matches!(solo.destroy_subtree(), Err(VsdbError::Io(_))));
+    assert!(matches!(
+        solo.meta().unwrap().state,
+        State::Destroying(None)
+    ));
+    solo.destroy();
+    assert_eq!(solo.meta().unwrap().state, State::Destroyed);
+    assert!(solo.is_dead());
+
+    let mut parent = DagMapRaw::new(None);
+    let mut child = DagMapRaw::new(Some(&mut parent));
+    let owner = child.meta().unwrap().state.owner().unwrap();
+    parent.unlink(owner.edge).unwrap();
+    child.destroy();
+    assert_eq!(child.meta().unwrap().state, State::Destroyed);
+    assert!(child.is_dead());
+}

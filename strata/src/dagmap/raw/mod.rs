@@ -512,20 +512,53 @@ impl DagMapRaw {
             marked.push(node);
         }
         // Descendants are finalized before removing their discovery edge.
-        // The target retains its owner through unlink, including on retry.
+        // Wipe this target's own discovery edges while `parent -> self` still
+        // links to it, then atomically unlink the parent and mark `self`
+        // `Destroyed` in one co-located batch (preserving `State::Clearing`).
         for mut node in marked.into_iter().rev() {
             if node.id() == self.id() {
                 continue;
             }
             node.finish_destroy()?;
         }
-        if let Some(link) = owner
-            && let Some((mut parent, _)) = self.lookup(link.map)?
+        {
+            let mut batch = self.store.batch();
+            batch.delete_range(&EDGE, &DATA);
+            batch.commit()?;
+        }
+        #[cfg(test)]
+        test::before_destroy_target_finalize()?;
+        let mut meta = self.meta()?;
+        let clearing = matches!(meta.state, State::Clearing { .. });
+        let parent_link = if let Some(link) = owner
+            && let Some((parent, _)) = self.lookup(link.map)?
             && parent.try_edge_target(link.edge)? == Some(self.id())
         {
-            parent.unlink(link.edge)?;
+            Some((parent, link.edge))
+        } else {
+            None
+        };
+        match (parent_link, clearing) {
+            (Some((mut parent, edge)), false) => {
+                meta.state = State::Destroyed;
+                let destroyed = meta.bytes();
+                let parent_edge = edge_key(edge);
+                let parent_edits: [(&[u8], Option<&[u8]>); 1] =
+                    [(parent_edge.as_slice(), None)];
+                let self_edits: [(&[u8], Option<&[u8]>); 1] =
+                    [(META.as_slice(), Some(destroyed.as_slice()))];
+                MapxRaw::write_colocated(&mut [
+                    (&mut parent.store, &parent_edits[..]),
+                    (&mut self.store, &self_edits[..]),
+                ])
+            }
+            (Some((mut parent, edge)), true) => parent.unlink(edge),
+            (None, false) => {
+                meta.state = State::Destroyed;
+                self.set_meta(meta)
+            }
+            (None, true) => Ok(()),
         }
-        self.finish_destroy()
     }
     fn finish_destroy(&mut self) -> Result<()> {
         let mut meta = self.meta()?;
