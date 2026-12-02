@@ -422,3 +422,79 @@ fn near_u64_max_ceiling_does_not_wrap_or_reissue_prefixes() {
 
     fs::remove_dir_all(&scratch).unwrap();
 }
+
+#[test]
+fn missing_ceiling_ignores_impossible_u64_max_in_opaque_bytes() {
+    if let Ok(phase) = env::var("VSDB_OPAQUE_MAX_PHASE") {
+        let base = PathBuf::from(env::var("VSDB_OPAQUE_MAX_BASE").unwrap());
+        let arg = env::var("VSDB_OPAQUE_MAX_ARG").unwrap_or_default();
+        match phase.as_str() {
+            "seed" => {
+                vsdb_configure(VsdbOptions::new(&base)).unwrap();
+                let mut m = MapxRaw::new();
+                let mut payload = b"VSMAPX02".to_vec();
+                payload.extend_from_slice(&u64::MAX.to_le_bytes());
+                payload.extend_from_slice(b"VSTYPE04");
+                payload.extend_from_slice(&[0xab; 8]);
+                payload.extend_from_slice(&u64::MAX.to_le_bytes());
+                m.insert(b"opaque", &payload);
+                m.try_sync_wal().unwrap();
+                let id = m.save_meta().unwrap();
+                println!("MAP={}", id.map_id);
+            }
+            "read_only" => {
+                vsdb_configure(VsdbOptions::read_only(&base)).unwrap();
+                let id: u64 = arg.parse().unwrap();
+                let m = MapxRaw::from_meta(id).unwrap();
+                assert!(m.get(b"opaque").is_some());
+            }
+            "read_write" => {
+                vsdb_configure(VsdbOptions::new(&base)).unwrap();
+                let id: u64 = arg.parse().unwrap();
+                let m = MapxRaw::from_meta(id).unwrap();
+                assert!(m.get(b"opaque").is_some());
+                let fresh = MapxRaw::new();
+                assert!(fresh.instance_id().map_id > id);
+            }
+            other => panic!("unknown phase {other}"),
+        }
+        return;
+    }
+
+    let scratch = env::temp_dir().join(format!(
+        "vsdb_opaque_max_{}_{}",
+        process_id(),
+        rand::random::<u128>()
+    ));
+    let base = scratch.join("base");
+    fs::create_dir_all(&base).unwrap();
+
+    let run_phase = |phase: &str, arg: &str| {
+        Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "missing_ceiling_ignores_impossible_u64_max_in_opaque_bytes",
+                "--nocapture",
+            ])
+            .env("VSDB_OPAQUE_MAX_PHASE", phase)
+            .env("VSDB_OPAQUE_MAX_BASE", &base)
+            .env("VSDB_OPAQUE_MAX_ARG", arg)
+            .output()
+            .unwrap()
+    };
+
+    let out = run_phase("seed", "");
+    assert!(out.status.success(), "seed failed: {out:?}");
+    let map_id = keyless_line(&String::from_utf8_lossy(&out.stdout), "MAP=").to_owned();
+
+    // Remove the ceiling file so recovery scans stored values and custom/meta files.
+    fs::remove_file(base.join("__SYSTEM__/__prefix_ceiling__")).unwrap();
+
+    let ro = run_phase("read_only", &map_id);
+    assert!(ro.status.success(), "read_only reopen failed: {ro:?}");
+
+    let rw = run_phase("read_write", &map_id);
+    assert!(rw.status.success(), "read_write reopen failed: {rw:?}");
+
+    fs::remove_dir_all(&scratch).unwrap();
+}

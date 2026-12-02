@@ -1033,6 +1033,15 @@ fn note_issued_prefix(max: &mut Option<Pre>, prefix: Pre) {
     }
 }
 
+/// Records a prefix found by heuristic scans of opaque keys, values, or
+/// filenames. `Pre::MAX` is the exclusive ceiling sentinel and can never be
+/// allocated or restored as a real handle prefix.
+fn note_meta_prefix(max: &mut Option<Pre>, prefix: Pre) {
+    if prefix < Pre::MAX {
+        note_issued_prefix(max, prefix);
+    }
+}
+
 fn note_db_prefixes(db: &DB, max: &mut Option<Pre>) -> Result<()> {
     let mut iter = db.iter().map_err(from_mmdb_err)?;
     while let Some((key, value)) = iter.step_next().map_err(from_mmdb_err)? {
@@ -1055,7 +1064,7 @@ fn note_meta_bytes(max: &mut Option<Pre>, bytes: &[u8]) {
             _ => continue,
         };
         if let Some(raw) = bytes.get(pos + offset..pos + offset + PREFIX_SIZE) {
-            note_issued_prefix(max, Pre::from_le_bytes(raw.try_into().unwrap()));
+            note_meta_prefix(max, Pre::from_le_bytes(raw.try_into().unwrap()));
         }
     }
 }
@@ -1083,7 +1092,7 @@ fn note_meta_dir(max: &mut Option<Pre>, dir: &Path, instance_meta: bool) -> Resu
                     && name.len() == 16
                     && let Ok(id) = Pre::from_str_radix(name, 16)
                 {
-                    note_issued_prefix(max, id);
+                    note_meta_prefix(max, id);
                 }
                 let mut file = fs::File::open(entry.path())?;
                 note_meta_stream(max, &mut file, &mut buf)?;
@@ -2303,5 +2312,36 @@ mod tests {
         let disk = persisted_ceiling();
         assert!(disk > my_max, "persisted ceiling {disk} not above {my_max}");
         assert!(disk >= GLOBAL_CEILING.load(Ordering::Acquire).min(disk));
+    }
+
+    #[test]
+    fn heuristic_ceiling_scans_ignore_unallocatable_u64_max() {
+        let mut max = None;
+        let mut raw_blob = b"VSMAPX02".to_vec();
+        raw_blob.extend_from_slice(&u64::MAX.to_le_bytes());
+        note_meta_bytes(&mut max, &raw_blob);
+        assert_eq!(max, None);
+
+        let mut typed_blob = b"VSTYPE04".to_vec();
+        typed_blob.extend_from_slice(&[0x12; 8]);
+        typed_blob.extend_from_slice(&u64::MAX.to_le_bytes());
+        note_meta_bytes(&mut max, &typed_blob);
+        assert_eq!(max, None);
+
+        // `u64::MAX - 1` is still the largest allocatable prefix and must be captured.
+        let mut valid_blob = b"VSMAPX02".to_vec();
+        valid_blob.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+        note_meta_bytes(&mut max, &valid_blob);
+        assert_eq!(max, Some(u64::MAX - 1));
+
+        // Stray `ffffffffffffffff` in `__instance_meta__` must also be ignored.
+        let dir = std::env::temp_dir()
+            .join(format!("vsdb-meta-max-{}", rand::random::<u128>()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ffffffffffffffff"), &raw_blob).unwrap();
+        let mut dir_max = None;
+        note_meta_dir(&mut dir_max, &dir, true).unwrap();
+        assert_eq!(dir_max, None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
