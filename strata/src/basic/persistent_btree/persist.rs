@@ -430,6 +430,7 @@ impl PersistentBTree {
         &mut self,
         raw: &[u8],
         gen_num: u64,
+        next_id: u64,
         roots: &[NodeId],
     ) -> Option<usize> {
         use sha3::{Digest, Keccak256};
@@ -445,26 +446,30 @@ impl PersistentBTree {
         if gen_num != generation || map != self.instance_id().map_id {
             return None;
         }
+        let ceiling = next_id.min(self.next_id());
         let mut counts = HashMap::new();
         while !data.is_empty() {
             let id = u64::from_le_bytes(data.split_off(..8)?.try_into().ok()?);
             let ref_count = u32::from_le_bytes(data.split_off(..4)?.try_into().ok()?);
-            if id & !CLASS_MASK == 0
-                || id & !CLASS_MASK >= self.next_id()
-                || ref_count == 0
-            {
+            if id & !CLASS_MASK == 0 || id & !CLASS_MASK >= ceiling || ref_count == 0 {
                 return None;
             }
             let mut children = Vec::new();
             if matches!(id & CLASS_MASK, 0 | BLOB_LEAF) {
                 let &n = data.split_off_first()?;
-                if n == 0 || n as usize > MAX_KEYS + 1 {
+                let valid_len = if id & CLASS_MASK == 0 {
+                    (2..=MAX_KEYS + 1).contains(&(n as usize))
+                } else {
+                    (1..=MAX_KEYS).contains(&(n as usize))
+                };
+                if !valid_len {
                     return None;
                 }
                 for _ in 0..n {
                     let child =
                         u64::from_le_bytes(data.split_off(..8)?.try_into().ok()?);
-                    if child & !CLASS_MASK >= id & !CLASS_MASK
+                    if child & !CLASS_MASK == 0
+                        || child & !CLASS_MASK >= id & !CLASS_MASK
                         || (id & CLASS_MASK == BLOB_LEAF) != (child & CLASS_MASK == BLOB)
                     {
                         return None;

@@ -184,14 +184,15 @@ impl<K, V> VerMap<K, V> {
         let live_roots: HashSet<_> =
             roots.iter().copied().filter(|r| *r != EMPTY_ROOT).collect();
         for &root in &live_roots {
-            let leaf = self
-                .tree
-                .nodes
-                .try_get_with(object_key(root), |bytes| Ok(NodeView::open(bytes)?.leaf))?
-                .ok_or_else(|| corrupt(format!("missing reachable root {root}")))?;
-            if root & CLASS_MASK == BLOB || (root & CLASS_MASK == 0) == leaf {
+            if root & CLASS_MASK == BLOB {
                 return Err(corrupt("invalid root page class"));
             }
+            self.tree
+                .nodes
+                .try_get_with(object_key(root), |bytes| {
+                    NodeView::open_committed(root, bytes).map(|_| ())
+                })?
+                .ok_or_else(|| corrupt(format!("missing reachable root {root}")))?;
         }
         let mut has_anchors = false;
         for tag in [RETIRED, STAGE] {
@@ -220,7 +221,8 @@ impl<K, V> VerMap<K, V> {
         } else if let Some(bytes) =
             self.tree.nodes.try_get_with(REFS, |raw| Ok(raw.to_vec()))?
         {
-            self.tree.load_refs(&bytes, hdr.generation, &roots)
+            self.tree
+                .load_refs(&bytes, hdr.generation, hdr.next_id, &roots)
         } else {
             None
         };

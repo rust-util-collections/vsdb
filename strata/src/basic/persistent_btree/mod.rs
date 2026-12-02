@@ -626,25 +626,27 @@ fn try_lookup_with<T>(
         Ok(child)
     }
 
-    fn step_internal(
-        id: NodeId,
-        key: &[u8],
-        bytes: &[u8],
-        check_all_children: bool,
-    ) -> Result<NodeId> {
+    fn step_internal(id: NodeId, key: &[u8], bytes: &[u8]) -> Result<NodeId> {
+        let page = NodeView::open_committed(id, bytes)?;
+        let slot = page.lower_bound(key, true);
+        Ok(page.child(slot))
+    }
+
+    fn step_cached_internal(id: NodeId, key: &[u8], bytes: &[u8]) -> Result<NodeId> {
         let page = NodeView::open(bytes)?;
-        if page.len == 0 || page.validated_class()? != 0 {
+        if page.leaf || page.len == 0 {
             return Err(VsdbError::Corrupt {
-                detail: format!("invalid committed tree page {id}"),
+                detail: format!("invalid cached internal tree page {id}"),
             });
         }
-        if check_all_children {
-            for i in 0..=page.len {
-                check_child(id, page.child(i))?;
-            }
+        let slot = page.try_lower_bound(key, true)?;
+        let child = page.child(slot);
+        if child & CLASS_MASK == BLOB {
+            return Err(VsdbError::Corrupt {
+                detail: format!("invalid tree child {child} in {id}"),
+            });
         }
-        let slot = page.lower_bound(key, true);
-        check_child(id, page.child(slot))
+        check_child(id, child)
     }
 
     if id == EMPTY_ROOT {
@@ -660,7 +662,7 @@ fn try_lookup_with<T>(
             #[cfg(test)]
             NODE_READS.with(|c| c.set(c.get() + 1));
             if let Some(cached) = runtime.page_cache.get(id) {
-                match step_internal(id, key, &cached, false) {
+                match step_cached_internal(id, key, &cached) {
                     Ok(child) => {
                         id = child;
                         continue;
@@ -673,7 +675,7 @@ fn try_lookup_with<T>(
             }
             let (child, raw) = nodes
                 .try_get_object(id, |bytes| {
-                    let child = step_internal(id, key, bytes, true)?;
+                    let child = step_internal(id, key, bytes)?;
                     Ok((child, Arc::<[u8]>::from(bytes)))
                 })?
                 .ok_or_else(|| VsdbError::Corrupt {
@@ -692,16 +694,9 @@ fn try_lookup_with<T>(
                     return decode(bytes).map(|v| Found::Value(Some(v)));
                 }
                 if id & CLASS_MASK == 0 {
-                    return step_internal(id, key, bytes, false).map(Found::Object);
+                    return step_internal(id, key, bytes).map(Found::Object);
                 }
-                let page = NodeView::open(bytes)?;
-                // An empty committed tree is represented by EMPTY_ROOT.
-                // Zero-slot pages may exist only while a removal is being built.
-                if page.len == 0 || page.validated_class()? != id & CLASS_MASK {
-                    return Err(VsdbError::Corrupt {
-                        detail: format!("invalid committed tree page {id}"),
-                    });
-                }
+                let page = NodeView::open_committed(id, bytes)?;
                 let slot = page.lower_bound(key, false);
                 if slot == page.len || page.key(slot) != key {
                     return Ok(Found::Value(None));
@@ -754,11 +749,13 @@ fn try_read_object(nodes: &MapxRawReader, id: NodeId) -> Result<Vec<u8>> {
 
 /// Validate an internal page before it may enter `InternalPageCache`.
 ///
-/// Fallible lookups trust a cache hit to be a validated page: they check the
-/// class and the routed child but not every child serial. Only pages that
-/// passed the full committed-page checks may be cached.
+/// Fallible lookups trust a cache hit to be a validated page: they perform
+/// O(1) header/non-empty checks plus a bounds-safe binary search and routed
+/// child validation without rescanning every slot. Only pages that passed
+/// the full committed-page checks may be cached.
 fn validate_cached_internal(id: NodeId, raw: &[u8]) -> Result<()> {
-    NodeView::open(raw).and_then(|page| page.check_id(id))
+    debug_assert_eq!(id & CLASS_MASK, 0);
+    NodeView::open_committed(id, raw).map(|_| ())
 }
 
 fn try_read_cached_reader_arc(
@@ -1854,8 +1851,7 @@ impl PersistentBTree {
         if id & CLASS_MASK == BLOB {
             return Ok(Vec::new());
         }
-        let page = NodeView::open(bytes)?;
-        page.check_id(id)?;
+        let page = NodeView::open_committed(id, bytes)?;
         Ok(page.edges())
     }
 

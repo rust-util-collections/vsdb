@@ -78,6 +78,17 @@ impl<'a> NodeView<'a> {
         Ok(page)
     }
 
+    pub(crate) fn open_committed(id: NodeId, raw: &'a [u8]) -> Result<Self> {
+        let page = Self::open(raw)?;
+        if id & !CLASS_MASK == 0 || page.len == 0 {
+            return Err(VsdbError::Corrupt {
+                detail: format!("empty or zero-id committed B+ tree page {id}"),
+            });
+        }
+        page.check_id(id)?;
+        Ok(page)
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         self.validated_class().map(|_| ())
     }
@@ -201,6 +212,41 @@ impl<'a> NodeView<'a> {
             }
         }
         lo
+    }
+
+    pub(super) fn try_key(&self, i: usize) -> Result<&'a [u8]> {
+        let invalid = || VsdbError::Corrupt {
+            detail: "invalid B+ tree slot offset".into(),
+        };
+        if i >= self.len {
+            return Err(invalid());
+        }
+        let payload_start = self.payload_start();
+        let start = if i == 0 {
+            payload_start
+        } else {
+            self.end(i - 1)
+        };
+        let end = self.key_end(i);
+        if start < payload_start || end < start || end > self.raw.len() {
+            return Err(invalid());
+        }
+        Ok(&self.raw[start..end])
+    }
+
+    pub(super) fn try_lower_bound(&self, key: &[u8], exclusive: bool) -> Result<usize> {
+        let mut lo = 0;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let k = self.try_key(mid)?;
+            if k < key || (exclusive && k == key) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
     }
     fn edge_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
         (0..self.len + usize::from(!self.leaf)).filter_map(|i| {

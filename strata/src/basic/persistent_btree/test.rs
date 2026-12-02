@@ -2260,3 +2260,99 @@ fn clone_registers_released_objects_for_compaction_and_keeps_unacquired_roots() 
     crate::Namespace::close_by_id(ns_id).unwrap();
     crate::Namespace::destroy(ns_id).unwrap();
 }
+
+#[test]
+fn committed_page_checks_reject_zero_slot_pages_and_evict_bad_cache_entries() {
+    let mut tree = PersistentBTree::new();
+    let entries: Vec<_> = (0u32..400)
+        .map(|i| (i.to_be_bytes().to_vec(), i.to_be_bytes().to_vec()))
+        .collect();
+    let root = tree.bulk_load(entries);
+    assert_eq!(root & super::CLASS_MASK, 0);
+    let Node::Internal { children, .. } = tree.node(root) else {
+        panic!("expected internal root");
+    };
+    let child_leaf = children[0];
+    assert_eq!(child_leaf & super::CLASS_MASK, super::LEAF);
+
+    // 1. A 0-slot internal page `[0x19, 0, child_le]` has a valid lower child
+    //    serial, yet must be rejected by both `validate_cached_internal` and
+    //    `checked_edges` (and never admitted into `InternalPageCache`).
+    let mut zero_internal = vec![0x19, 0];
+    zero_internal.extend_from_slice(&child_leaf.to_le_bytes());
+    assert!(matches!(
+        super::validate_cached_internal(root, &zero_internal),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        PersistentBTree::checked_edges(root, &zero_internal),
+        Err(VsdbError::Corrupt { .. })
+    ));
+
+    // 2. A 0-slot committed leaf `[0x18, 0]` must be rejected by `checked_edges`.
+    assert!(matches!(
+        PersistentBTree::checked_edges(child_leaf, &[0x18, 0]),
+        Err(VsdbError::Corrupt { .. })
+    ));
+
+    // 3. `try_read_cached_reader_arc` must reject a 0-slot internal page on disk
+    //    without admitting it into `InternalPageCache`.
+    let cold = tree.clone();
+    let mut cold_nodes = cold.nodes.clone();
+    cold_nodes.insert(object_key(root), &zero_internal);
+    let cold_reader = cold_nodes.reader();
+    assert!(matches!(
+        super::try_read_cached_reader_arc(&cold.runtime, &cold_reader, root),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(cold.runtime.page_cache.get(root).is_none());
+
+    // 4. Synthetically injected invalid cached entries must return Corrupt
+    //    without panicking and be evicted on cache hit.
+    let key = 7u32.to_be_bytes();
+    // 4a. 0-slot internal cached entry
+    cold.runtime
+        .page_cache
+        .insert(root, zero_internal.clone().into());
+    assert!(matches!(
+        cold.try_get_committed_with(root, &key, |v| Ok(v.to_vec())),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(cold.runtime.page_cache.get(root).is_none());
+
+    // 4b. Leaf page cached under an internal ID
+    let leaf_bytes = tree.nodes.get(object_key(child_leaf)).unwrap();
+    cold.runtime.page_cache.insert(root, leaf_bytes.into());
+    assert!(matches!(
+        cold.try_get_committed_with(root, &key, |v| Ok(v.to_vec())),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(cold.runtime.page_cache.get(root).is_none());
+
+    // 4c. Out-of-bounds key_end offset in cached internal page (must not panic)
+    let mut bad_offset = vec![0x19, 1];
+    bad_offset.extend_from_slice(&9999u32.to_le_bytes());
+    bad_offset.extend_from_slice(&child_leaf.to_le_bytes());
+    bad_offset.extend_from_slice(&child_leaf.to_le_bytes());
+    cold.runtime.page_cache.insert(root, bad_offset.into());
+    assert!(matches!(
+        cold.try_get_committed_with(root, &key, |v| Ok(v.to_vec())),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(cold.runtime.page_cache.get(root).is_none());
+
+    // 4d. BLOB child in routed slot of cached internal page
+    let blob_child = super::BLOB | 1;
+    let mut blob_in_internal = vec![0x19, 1];
+    blob_in_internal.extend_from_slice(&(22u32).to_le_bytes()); // payload_start=22, empty key
+    blob_in_internal.extend_from_slice(&blob_child.to_le_bytes());
+    blob_in_internal.extend_from_slice(&blob_child.to_le_bytes());
+    cold.runtime
+        .page_cache
+        .insert(root, blob_in_internal.into());
+    assert!(matches!(
+        cold.try_get_committed_with(root, &key, |v| Ok(v.to_vec())),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(cold.runtime.page_cache.get(root).is_none());
+}

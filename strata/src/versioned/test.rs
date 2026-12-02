@@ -6438,11 +6438,20 @@ fn merkle_root_returns_an_error_for_an_unreadable_changed_page() {
 
     // A damaged empty leaf `[0x18, 0]` on a cold or full rebuild must return
     // `Corrupt` rather than silently omitting keys and forging an absence proof.
-    vp.map_mut().tree.nodes.insert(left_page, [0x18, 0]);
+    // Open the cold `VerMapWithProof` while the leaf is intact, then corrupt
+    // `left_page` to `[0x18, 0]` so both deep verification and cold Merkle
+    // rebuilds catch the damaged non-root leaf.
+    vp.map_mut().tree.nodes.insert(left_page, &saved_left);
     let bad_commit = vp.map_mut().commit(main).unwrap();
+    let saved_id = vp.map().save_meta().unwrap();
     let mut cold = VerMapWithProof::<u32, u32, MptCalc>::from_map(
-        VerMap::from_meta(vp.map().save_meta().unwrap()).unwrap(),
+        VerMap::from_meta(saved_id).unwrap(),
     );
+    vp.map_mut().tree.nodes.insert(left_page, [0x18, 0]);
+    assert!(matches!(
+        VerMap::<u32, u32>::from_meta_verified(saved_id),
+        Err(VsdbError::Corrupt { .. })
+    ));
     assert!(matches!(
         cold.prove_at_commit(bad_commit, &0),
         Err(VsdbError::Corrupt { .. })
@@ -6615,4 +6624,285 @@ fn active_history_publication_bypasses_stale_cached_branch_heads() {
     assert_eq!(alias.head_commit(main).unwrap().unwrap().id(), merged);
     assert_eq!(alias.get(main, &2).unwrap(), Some(20));
     assert_eq!(reader.snapshot(main).unwrap().get(&2), Some(20));
+}
+
+#[test]
+fn recover_rejects_corrupt_live_roots_even_with_valid_refs_checkpoint() {
+    use crate::basic::persistent_btree::{
+        BLOB, BLOB_LEAF, CLASS_MASK, LEAF, Node, object_key,
+    };
+
+    // Case A: leaf root (inline) + BLOB_LEAF commit root under a valid REFS checkpoint.
+    let mut map = VerMap::<u32, Vec<u8>>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &vec![1u8; 8]).unwrap();
+    map.insert(main, &2, &vec![2u8; 8]).unwrap();
+    let inline_commit = map.commit(main).unwrap();
+    let inline_root = map.get_commit(inline_commit).unwrap().root;
+    assert_eq!(inline_root & CLASS_MASK, LEAF);
+
+    map.insert(main, &3, &vec![3u8; 2048]).unwrap();
+    let blob_commit = map.commit(main).unwrap();
+    let blob_root = map.get_commit(blob_commit).unwrap().root;
+    assert_eq!(blob_root & CLASS_MASK, BLOB_LEAF);
+
+    map.flush().unwrap();
+    let id = map.save_meta().unwrap();
+    let inline_key = object_key(inline_root);
+    let saved_inline = map.tree.nodes.get(inline_key).unwrap();
+    let blob_key = object_key(blob_root);
+    let saved_blob = map.tree.nodes.get(blob_key).unwrap();
+
+    // A1: 0-slot leaf root `[0x18, 0]`
+    map.tree.nodes.insert(inline_key, [0x18, 0]);
+    assert!(
+        matches!(
+            VerMap::<u32, Vec<u8>>::from_meta(id),
+            Err(VsdbError::Corrupt { .. })
+        ),
+        "REFS fast path accepted 0-slot leaf root"
+    );
+
+    // A2: out-of-bounds slot offset on leaf root
+    let mut bad_offset = vec![0x18, 1];
+    bad_offset.extend_from_slice(&9999u32.to_le_bytes());
+    bad_offset.extend_from_slice(&9999u64.to_le_bytes());
+    map.tree.nodes.insert(inline_key, &bad_offset);
+    assert!(
+        matches!(
+            VerMap::<u32, Vec<u8>>::from_meta(id),
+            Err(VsdbError::Corrupt { .. })
+        ),
+        "REFS fast path accepted out-of-bounds leaf slot offset"
+    );
+
+    // A3: unsorted keys on leaf root
+    let mut unsorted = saved_inline.clone();
+    // Swap the two 4-byte BE keys (1 and 2) in-place while keeping lengths equal.
+    let p1 = unsorted
+        .windows(4)
+        .position(|w| w == 1u32.to_be_bytes())
+        .unwrap();
+    let p2 = unsorted
+        .windows(4)
+        .position(|w| w == 2u32.to_be_bytes())
+        .unwrap();
+    unsorted[p1..p1 + 4].copy_from_slice(&2u32.to_be_bytes());
+    unsorted[p2..p2 + 4].copy_from_slice(&1u32.to_be_bytes());
+    map.tree.nodes.insert(inline_key, &unsorted);
+    assert!(
+        matches!(
+            VerMap::<u32, Vec<u8>>::from_meta(id),
+            Err(VsdbError::Corrupt { .. })
+        ),
+        "REFS fast path accepted unsorted keys on leaf root"
+    );
+
+    // A4: wrong class (BLOB_LEAF bytes stored under LEAF root ID)
+    map.tree.nodes.insert(inline_key, &saved_blob);
+    assert!(
+        matches!(
+            VerMap::<u32, Vec<u8>>::from_meta(id),
+            Err(VsdbError::Corrupt { .. })
+        ),
+        "REFS fast path accepted BLOB_LEAF payload under LEAF root ID"
+    );
+    map.tree.nodes.insert(inline_key, &saved_inline);
+
+    // A5: wrong class (inline LEAF bytes stored under BLOB_LEAF root ID)
+    map.tree.nodes.insert(blob_key, &saved_inline);
+    assert!(
+        matches!(
+            VerMap::<u32, Vec<u8>>::from_meta(id),
+            Err(VsdbError::Corrupt { .. })
+        ),
+        "REFS fast path accepted inline LEAF payload under BLOB_LEAF root ID"
+    );
+    map.tree.nodes.insert(blob_key, &saved_blob);
+    drop(map);
+    assert!(VerMap::<u32, Vec<u8>>::from_meta(id).is_ok());
+
+    // Case B: internal root under a valid REFS checkpoint.
+    let mut big = VerMap::<u32, u32>::new();
+    let big_main = big.main_branch();
+    big.bulk_load(big_main, (0..400u32).map(|k| (k, k)))
+        .unwrap();
+    let big_commit = big.commit(big_main).unwrap();
+    let big_root = big.get_commit(big_commit).unwrap().root;
+    assert_eq!(big_root & CLASS_MASK, 0);
+    big.flush().unwrap();
+    let big_id = big.save_meta().unwrap();
+    let big_key = object_key(big_root);
+    let saved_big = big.tree.nodes.get(big_key).unwrap();
+    let Node::Internal { keys, children } = big.tree.node(big_root) else {
+        panic!("expected internal root");
+    };
+
+    // B1: 0-slot internal root `[0x19, 0, valid_lower_child]`
+    let mut zero_internal = vec![0x19, 0];
+    zero_internal.extend_from_slice(&children[0].to_le_bytes());
+    big.tree.nodes.insert(big_key, &zero_internal);
+    assert!(
+        matches!(
+            VerMap::<u32, u32>::from_meta(big_id),
+            Err(VsdbError::Corrupt { .. })
+        ),
+        "REFS fast path accepted 0-slot internal root"
+    );
+
+    // B2: bad child serial (cyclic child == big_root)
+    let mut bad_children = children.clone();
+    bad_children[1] = big_root;
+    let cyclic = Node::Internal {
+        keys: keys.clone(),
+        children: bad_children,
+    }
+    .encode();
+    big.tree.nodes.insert(big_key, &cyclic);
+    assert!(
+        matches!(
+            VerMap::<u32, u32>::from_meta(big_id),
+            Err(VsdbError::Corrupt { .. })
+        ),
+        "REFS fast path accepted cyclic child serial on internal root"
+    );
+
+    // B3: BLOB child inside internal root
+    let mut blob_children = children;
+    blob_children[0] = BLOB | 1;
+    let with_blob_child = Node::Internal {
+        keys,
+        children: blob_children,
+    }
+    .encode();
+    big.tree.nodes.insert(big_key, &with_blob_child);
+    assert!(
+        matches!(
+            VerMap::<u32, u32>::from_meta(big_id),
+            Err(VsdbError::Corrupt { .. })
+        ),
+        "REFS fast path accepted BLOB child on internal root"
+    );
+
+    big.tree.nodes.insert(big_key, &saved_big);
+    drop(big);
+    assert!(VerMap::<u32, u32>::from_meta(big_id).is_ok());
+}
+
+#[test]
+fn tampered_refs_checkpoint_child_counts_fall_back_to_full_recount() {
+    use crate::basic::persistent_btree::{
+        BLOB, BLOB_LEAF, CLASS_MASK, MAX_KEYS, Node, object_key,
+    };
+    use sha3::{Digest, Keccak256};
+
+    fn sign_refs(
+        generation: u64,
+        map_id: u64,
+        entries: &[(u64, u32, &[u64])],
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&generation.to_le_bytes());
+        raw.extend_from_slice(&map_id.to_le_bytes());
+        for &(id, rc, children) in entries {
+            raw.extend_from_slice(&id.to_le_bytes());
+            raw.extend_from_slice(&rc.to_le_bytes());
+            if matches!(id & CLASS_MASK, 0 | BLOB_LEAF) {
+                raw.push(u8::try_from(children.len()).unwrap());
+                for &c in children {
+                    raw.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+        let sum = Keccak256::digest(&raw);
+        raw.extend_from_slice(&sum);
+        raw
+    }
+
+    // Case 1: internal page claiming n = 1 child (< 2) in REFS must be rejected
+    // and fall back to full recount (sweeping an unanchored orphan blob).
+    {
+        let mut map = VerMap::<u32, u32>::new();
+        let main = map.main_branch();
+        map.bulk_load(main, (0..100u32).map(|k| (k, k))).unwrap();
+        let c1 = map.commit(main).unwrap();
+        let root = map.get_commit(c1).unwrap().root;
+        assert_eq!(root & CLASS_MASK, 0);
+        let Node::Internal { children, .. } = map.tree.node(root) else {
+            panic!("expected internal root");
+        };
+        let child0 = children[0];
+        map.flush().unwrap();
+        let id = map.save_meta().unwrap();
+
+        let hdr = super::store::Header::get(&map.tree.nodes).unwrap();
+        let orphan_serial = hdr.next_id;
+        let orphan_key = object_key(BLOB | orphan_serial);
+        let mut bumped = hdr;
+        bumped.next_id = orphan_serial + 1;
+
+        // `root` is owned twice (HEAD.dirty_root + c1.root), claims only 1 child.
+        let tampered = sign_refs(
+            bumped.generation,
+            map.instance_id().map_id,
+            &[(root, 2, &[child0]), (child0, 1, &[])],
+        );
+        let mut batch = map.tree.nodes.batch();
+        batch.insert(super::store::HEADER, bumped.bytes());
+        batch.insert(orphan_key, [0xdeu8; 8]);
+        batch.insert(super::store::REFS, tampered);
+        batch.commit_sync().unwrap();
+        drop(map);
+
+        let reopened = VerMap::<u32, u32>::from_meta(id).unwrap();
+        assert!(
+            !reopened.tree.nodes.contains_key(orphan_key),
+            "load_refs accepted internal page with 1 child instead of falling back to recount"
+        );
+        assert_eq!(reopened.get(main, &99).unwrap(), Some(99));
+    }
+
+    // Case 2: BLOB_LEAF claiming n = MAX_KEYS + 1 blob children in REFS must be
+    // rejected and fall back to full recount (sweeping an unanchored orphan blob).
+    {
+        let mut map = VerMap::<u32, Vec<u8>>::new();
+        let main = map.main_branch();
+        map.insert(main, &1, &vec![0xabu8; 2048]).unwrap();
+        let c1 = map.commit(main).unwrap();
+        let root = map.get_commit(c1).unwrap().root;
+        assert_eq!(root & CLASS_MASK, BLOB_LEAF);
+        let blob_id =
+            Node::decode_children(&map.tree.nodes.get(object_key(root)).unwrap())[0];
+        map.flush().unwrap();
+        let id = map.save_meta().unwrap();
+
+        let hdr = super::store::Header::get(&map.tree.nodes).unwrap();
+        let orphan_serial = hdr.next_id;
+        let orphan_key = object_key(BLOB | orphan_serial);
+        let mut bumped = hdr;
+        bumped.next_id = orphan_serial + 1;
+
+        let over_children = vec![blob_id; MAX_KEYS + 1];
+        let tampered = sign_refs(
+            bumped.generation,
+            map.instance_id().map_id,
+            &[
+                (root, 2, &over_children),
+                (blob_id, (MAX_KEYS + 1) as u32, &[]),
+            ],
+        );
+        let mut batch = map.tree.nodes.batch();
+        batch.insert(super::store::HEADER, bumped.bytes());
+        batch.insert(orphan_key, [0xefu8; 8]);
+        batch.insert(super::store::REFS, tampered);
+        batch.commit_sync().unwrap();
+        drop(map);
+
+        let reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+        assert!(
+            !reopened.tree.nodes.contains_key(orphan_key),
+            "load_refs accepted BLOB_LEAF with MAX_KEYS + 1 children instead of falling back to recount"
+        );
+        assert_eq!(reopened.get(main, &1).unwrap(), Some(vec![0xabu8; 2048]));
+    }
 }
