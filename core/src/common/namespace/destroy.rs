@@ -152,32 +152,36 @@ impl Name {
 
 impl Target {
     pub(super) fn check(root: &Path, record: &NsRecord) -> Result<Self> {
-        let mut placement = root.to_owned();
-        let alias =
-            if existing(fs::symlink_metadata(root))?.is_some_and(|m| m.is_symlink()) {
-                let (parent_path, leaf) = parent_and_name(root)?;
-                let parent = Dir::open_ambient_dir(parent_path, ambient_authority())?;
-                if let Some(meta) =
-                    existing(parent.symlink_metadata(leaf))?.filter(Metadata::is_symlink)
-                    && let Some(link) = existing(parent.read_link_contents(leaf))?
-                {
-                    placement = parent_path.join(&link);
-                    Some((
-                        Name {
-                            path: root.to_owned(),
-                            parent: syncable_parent(parent)?,
-                        },
-                        Identity {
-                            metadata: meta,
-                            link: Some(link),
-                        },
-                    ))
-                } else {
-                    None
-                }
+        // Strip any trailing separator or `.` before `symlink_metadata`, since
+        // POSIX `lstat` follows symlinks when the path ends with `/`.
+        let (parent_path, leaf) = parent_and_name(root)?;
+        let entry_path = parent_path.join(leaf);
+        let mut placement = entry_path.clone();
+        let alias = if existing(fs::symlink_metadata(&entry_path))?
+            .is_some_and(|m| m.is_symlink())
+        {
+            let parent = Dir::open_ambient_dir(parent_path, ambient_authority())?;
+            if let Some(meta) =
+                existing(parent.symlink_metadata(leaf))?.filter(Metadata::is_symlink)
+                && let Some(link) = existing(parent.read_link_contents(leaf))?
+            {
+                placement = parent_path.join(&link);
+                Some((
+                    Name {
+                        path: entry_path,
+                        parent: syncable_parent(parent)?,
+                    },
+                    Identity {
+                        metadata: meta,
+                        link: Some(link),
+                    },
+                ))
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         let directory = existing(Name::lock_directory(&placement))?;
         if let Some((dir, name)) = &directory {
             universe::validate_namespace_dir(

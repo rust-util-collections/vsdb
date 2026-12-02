@@ -633,15 +633,20 @@ fn validate_explicit_root(
             candidate.display()
         )));
     }
-    if candidate.as_os_str().to_str().is_none() {
+    let Some(raw) = candidate.as_os_str().to_str() else {
         return Err(ns_err(format!(
             "namespace path must be valid UTF-8: {}",
             candidate.display()
         )));
-    }
+    };
+    // `Path::components` normalizes away non-leading `.` segments on absolute
+    // paths, so check raw separator-delimited segments as well.
     if candidate
         .components()
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || raw
+            .split(std::path::is_separator)
+            .any(|seg| seg == "." || seg == "..")
     {
         return Err(ns_err(format!(
             "namespace path must not contain `.`/`..` components: {}",
@@ -1816,6 +1821,84 @@ mod tests {
         fs::remove_dir_all(scratch).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn destroy_handles_symlinks_with_trailing_separator() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = env::temp_dir().join(format!(
+            "vsdb-trailing-slash-symlink-{}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir_all(&scratch).unwrap();
+
+        // 1) Live symlink registered with a trailing slash: destroy must remove
+        // both the target directory and the symlink alias.
+        let real_dir = scratch.join("real_ns");
+        let link_dir = scratch.join("link_ns");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+        let with_slash = PathBuf::from(format!("{}/", link_dir.display()));
+        let ns = Namespace::create_with(NamespaceOpts {
+            path: Some(with_slash),
+            shards: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let live_id = ns.id();
+        ns.close().unwrap();
+        Namespace::destroy(live_id).unwrap();
+        assert!(!real_dir.exists());
+        assert!(
+            fs::symlink_metadata(&link_dir).is_err(),
+            "trailing-slash destroy left dangling symlink behind"
+        );
+
+        // 2) Established root with a trailing slash replaced by a dangling
+        // symlink: destroy must refuse with Corrupt and keep the registry entry.
+        let established_root = scratch.join("established");
+        let ns = Namespace::create_with(NamespaceOpts {
+            path: Some(PathBuf::from(format!("{}/", established_root.display()))),
+            shards: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let dangling_id = ns.id();
+        ns.close().unwrap();
+        fs::remove_dir_all(&established_root).unwrap();
+        let missing_target = scratch.join("unmounted");
+        symlink(&missing_target, &established_root).unwrap();
+
+        assert!(matches!(
+            Namespace::destroy(dangling_id),
+            Err(VsdbError::Corrupt { .. })
+        ));
+        assert_eq!(fs::read_link(&established_root).unwrap(), missing_target);
+        assert!(
+            Namespace::list()
+                .unwrap()
+                .iter()
+                .any(|info| info.id == dangling_id)
+        );
+        // Also verify pre-existing legacy `/.` paths work in Target::check.
+        let rec = NsRecord {
+            state: NsLifecycleState::Established,
+            id: dangling_id,
+            path: None,
+            shards: 1,
+            mem_budget_mb: None,
+            created_at: 0,
+        };
+        assert!(matches!(
+            destroy::Target::check(&established_root.join("."), &rec),
+            Err(VsdbError::Corrupt { .. })
+        ));
+
+        fs::remove_file(&established_root).unwrap();
+        Namespace::destroy(dangling_id).unwrap();
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
     #[test]
     fn destroy_succeeds_when_the_root_disappears_after_unregistering() {
         let ns = Namespace::create().unwrap();
@@ -1997,6 +2080,52 @@ mod tests {
         assert!(validate_registry(&reg).is_err());
         reg.entries[0] = record(1, 65);
         assert!(validate_registry(&reg).is_err());
+    }
+
+    #[test]
+    fn validate_explicit_root_rejects_literal_dot_segments() {
+        let scratch =
+            env::temp_dir().join(format!("vsdb-dot-seg-{}", rand::random::<u128>()));
+        fs::create_dir_all(&scratch).unwrap();
+
+        let trailing_dot = scratch.join("ns_dot").join(".");
+        let middle_dot = PathBuf::from(format!("{}/./ns_mid", scratch.display()));
+        let parent_dot = scratch.join("ns_parent").join("..");
+        for bad in [&trailing_dot, &middle_dot, &parent_dot] {
+            let err = Namespace::create_with(NamespaceOpts {
+                path: Some(bad.clone()),
+                shards: 1,
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, VsdbError::Namespace { .. }),
+                "expected Namespace error for {}, got {err:?}",
+                bad.display()
+            );
+        }
+
+        // Regular dotfiles (e.g. `.hidden_ns`) remain valid explicit roots.
+        let hidden = scratch.join(".hidden_ns");
+        let ns = Namespace::create_with(NamespaceOpts {
+            path: Some(hidden.clone()),
+            shards: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let id = ns.id();
+        ns.close().unwrap();
+
+        // `relocate` uses the same validator and must reject literal `.` too.
+        let moved = scratch.join("moved_ns");
+        fs::rename(&hidden, &moved).unwrap();
+        assert!(matches!(
+            Namespace::relocate(id, moved.join(".")),
+            Err(VsdbError::Namespace { .. })
+        ));
+        Namespace::relocate(id, &moved).unwrap();
+        Namespace::destroy(id).unwrap();
+        fs::remove_dir_all(scratch).unwrap();
     }
 
     fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
