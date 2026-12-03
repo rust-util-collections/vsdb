@@ -1,17 +1,18 @@
 # Audit Findings
 
-> Maintained by $x-fix, $x-commit and $x-overhaul.
+> Maintained by `$x-review`, `$x-fix`, `$x-commit` and `$x-overhaul`.
 > Registry edits are not code writes.
 >
 > **Won't Fix is not permanent.** Re-evaluate an entry when a review touches
 > its code, callers, assumptions, or subsystem; a full audit checks every entry.
 >
-> Disproven findings are removed rather than kept as backlog.
 > Resolved history belongs in Git and CHANGELOG.
 
 ## Open
 
-None.
+*None.*
+
+---
 
 ## Won't Fix
 
@@ -56,3 +57,9 @@ None.
 - **Where**: `docs/evaluations/v18-tree-v5/stock/geometry.rs` (`main`)
 - **What**: The stock tree report says the probe confirmed 16 shards, a 16 MiB shard write buffer, four immutable generations and 268,435,456 bytes for each shared cache store. The probe asserts only the first three; the segmented and overflow capacities are printed, so a capacity change still exits successfully.
 - **Reason**: The probe's printed geometry is recorded in `stock/host.json` under `final_observed_geometry`, and that receipt carries the probe's SHA-256. Adding assertions would change the recorded probe identity and invalidate the historical evidence it documents. The probe is a reproduction aid for a named revision, not a live workspace gate.
+
+---
+
+## Rejected
+
+*None.*
