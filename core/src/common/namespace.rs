@@ -519,6 +519,20 @@ fn validate_registry(reg: &RegistryFile) -> Result<()> {
                 rec.id, rec.shards
             )));
         }
+        // Creation and relocation only persist absolute roots. A relative or
+        // empty record cannot describe a placed namespace, and resolving it
+        // against the process working directory would create or delete an
+        // unrelated tree. Older writers always stored absolute paths, so this
+        // only rejects damaged registries.
+        if let Some(path) = &rec.path {
+            let root = Path::new(path);
+            if root.as_os_str().is_empty() || !root.is_absolute() {
+                return Err(ns_err(format!(
+                    "registry entry {} has a non-absolute root path {path:?}",
+                    rec.id
+                )));
+            }
+        }
         max_id = max_id.max(rec.id);
     }
     if reg.next_id <= max_id {
@@ -2080,6 +2094,19 @@ mod tests {
         assert!(validate_registry(&reg).is_err());
         reg.entries[0] = record(1, 65);
         assert!(validate_registry(&reg).is_err());
+
+        reg.entries[0] = record(1, 4);
+        reg.entries[0].path = Some(String::new());
+        assert!(validate_registry(&reg).is_err());
+        reg.entries[0].path = Some("relative/root".into());
+        assert!(validate_registry(&reg).is_err());
+        reg.entries[0].path = Some(
+            std::env::temp_dir()
+                .join("vsdb-registry-path")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        assert!(validate_registry(&reg).is_ok());
     }
 
     #[test]
