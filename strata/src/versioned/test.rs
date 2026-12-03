@@ -4955,6 +4955,62 @@ fn verify_pages_detects_corrupted_cached_internal_page() {
 }
 
 #[test]
+fn mutation_rejects_a_committed_page_referencing_an_untracked_child() {
+    use crate::basic::persistent_btree::{LEAF, LeafVal, Node, object_key};
+
+    let mut map = VerMap::<u32, u32>::new();
+    let main = map.main_branch();
+    for k in (0u32..80).step_by(2) {
+        map.insert(main, &k, &(k * 10)).unwrap();
+    }
+    let _ = map.commit(main).unwrap();
+    map.flush().unwrap();
+    let id = map.save_meta().unwrap();
+    let root = map.get_branch(main).unwrap().dirty_root;
+    let raw = map.tree.nodes.get(object_key(root)).unwrap();
+    let Node::Internal { keys, mut children } = Node::decode(&raw) else {
+        panic!("expected an internal working root");
+    };
+    assert!(children.len() >= 2);
+    // Serial 1 was allocated to the first leaf, so `LEAF | 1` is a valid
+    // child id. The internal class at serial 2 was never allocated: the
+    // checkpoint does not track it, and rebuilding the root would panic
+    // while walking its children.
+    let stray_leaf = LEAF | 1;
+    let untracked = 2u64;
+    assert_ne!(children[1], untracked);
+    map.tree.nodes.insert(
+        object_key(stray_leaf),
+        Node::Leaf {
+            keys: vec![b"stray".to_vec()],
+            values: vec![LeafVal::Bytes(b"v".to_vec())],
+        }
+        .encode(),
+    );
+    map.tree.nodes.insert(
+        object_key(untracked),
+        Node::Internal {
+            keys: vec![b"stray".to_vec()],
+            children: vec![stray_leaf, stray_leaf],
+        }
+        .encode(),
+    );
+    children[1] = untracked;
+    map.tree
+        .nodes
+        .insert(object_key(root), Node::Internal { keys, children }.encode());
+    map.tree.nodes.try_sync_wal().unwrap();
+    drop(map);
+
+    let mut map = VerMap::<u32, u32>::from_meta(id).unwrap();
+    let before = map.get_branch(main).unwrap().dirty_root;
+    let result = map.insert(main, &1, &7);
+    assert!(matches!(result, Err(VsdbError::Corrupt { .. })));
+    assert_eq!(map.get_branch(main).unwrap().dirty_root, before);
+    assert_eq!(map.get(main, &4).unwrap(), Some(40));
+}
+
+#[test]
 fn validate_commit_graph_rejects_a_self_parent() {
     let mut m: VerMap<u32, u32> = VerMap::new();
     let main = m.main_branch();

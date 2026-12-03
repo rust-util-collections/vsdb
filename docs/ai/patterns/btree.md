@@ -42,8 +42,12 @@ copies exclude source leases; VerMap then recounts its copied persistent roots.
 
 **BT11 Internal page cache** — `TreeRuntime` shares a byte-bounded, eight-shard clock
 cache across handles to one tree. Pending pages take precedence. Cache only
-committed internal pages, keyed by their immutable node ID. Check eviction on
-reclamation and isolation across trees with overlapping node IDs.
+committed internal pages that have at least one key and whose class and
+descending child serials validate. Before a structural edit consumes a page,
+every child or blob edge must also exist in the tracked reference map; a
+published edge outside that map is corruption and must not be used for an
+edit. Check eviction on reclamation and isolation across trees with
+overlapping node IDs.
 
 **BT12 Fallible leased reads** — Trace `WorkingEdit::get` on an overlay
 miss through `RootLease::try_get_with`. `EMPTY_ROOT` or an absent user key

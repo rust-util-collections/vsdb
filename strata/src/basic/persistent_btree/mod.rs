@@ -1395,6 +1395,23 @@ impl PersistentBTree {
                         detail: format!("empty committed B+ tree page {id}"),
                     });
                 }
+                // Every child and value-blob edge must have a reference count.
+                // A malformed committed page can name a well-formed but
+                // untracked ID; a structural edit would then rebuild it and
+                // panic while walking its children.
+                let refs = self.runtime.refs.lock();
+                if refs.ready {
+                    for child in page.edges() {
+                        if !refs.counts.contains_key(&child) {
+                            return Err(VsdbError::Corrupt {
+                                detail: format!(
+                                    "untracked child {child} on B+ tree page {id}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                drop(refs);
                 Ok(read(&page))
             })
             .inspect_err(|_| {

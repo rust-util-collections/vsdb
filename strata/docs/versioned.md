@@ -45,8 +45,8 @@ fn main() -> vsdb::Result<()> {
 Updating a leaf allocates new pages along its path and keeps unaffected
 subtrees shared. Splits and underflow repair can also touch neighboring pages.
 A single-key insertion or removal that encounters an unreadable page returns
-the storage error and preserves the working root. A missing or malformed
-referenced page returns `VsdbError::Corrupt`. The same distinction applies to
+the storage error and preserves the working root. A missing or malformed page
+that the operation reads returns `VsdbError::Corrupt`. The same distinction applies to
 `has_uncommitted`, `rollback_to`, `merge` and the commit and working-state
 diffs. A merge that encounters such a read error leaves the target head in place.
 
