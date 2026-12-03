@@ -174,4 +174,7 @@ For final removal, destroy moves the name into a private sibling directory
 and checks its identity there. If a replacement was moved, destroy restores
 it without overwriting an occupied name. If restoration fails, the error
 identifies the retained entry under `.vsdb-destroy-*/entry`. An interruption
-can also leave an entry there. [Destruction implementation](../core/src/common/namespace/destroy.rs)
+can also leave an entry there. A symlink root whose parent cannot be opened
+to fence the alias is refused before the registry entry is removed, so the
+namespace stays registered for a later retry.
+[Destruction implementation](../core/src/common/namespace/destroy.rs)

@@ -166,10 +166,27 @@ impl Target {
                 && let Some(link) = existing(parent.read_link_contents(leaf))?
             {
                 placement = parent_path.join(&link);
+                let alias_parent = syncable_parent(parent)?;
+                if alias_parent.is_none() {
+                    // The target can still be emptied, but the alias entry
+                    // could not be unlinked or fenced afterwards, which
+                    // would report failure after durably unregistering the
+                    // namespace. Refuse while the registry entry can still
+                    // make a later retry possible.
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "cannot open the parent of symlinked namespace \
+                             root {} to fence its removal",
+                            entry_path.display()
+                        ),
+                    )
+                    .into());
+                }
                 Some((
                     Name {
                         path: entry_path,
-                        parent: syncable_parent(parent)?,
+                        parent: alias_parent,
                     },
                     Identity {
                         metadata: meta,
