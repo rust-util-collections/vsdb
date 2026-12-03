@@ -3,8 +3,50 @@
 All notable changes to this project will be documented in this file.
 
 Compiler requirements below are historical release notes. Current development
-uses the official latest stable Rust, without a declared compatible version
+uses the host's installed Rust toolchain, without a declared compatible version
 range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain).
+
+## [v19.0.6]
+
+Existing v19 stores open in place.
+
+### Fixed
+
+- `vsdb_core` preserves I/O errors when statting shard entries during preflight,
+  ignores the unallocatable `u64::MAX` prefix in heuristic ceiling scans, keeps
+  the debug deferred-prefix check fallible on fail-stopped shards, closes the
+  read-only configure race before namespace and composite writes, rejects
+  literal `.`/`..` segments in explicit roots and non-absolute roots in
+  persisted registries, strips trailing separators before symlink checks on
+  destroy, and refuses unfenceable symlink roots before unregistering them.
+- `VerMap` and `PersistentBTree` enforce committed page validation (including
+  non-empty, non-zero serial, and tracked child/blob edge checks) and tight
+  `[0x07]` reference-checkpoint bounds, surface unreadable shared roots in
+  `has_uncommitted`, retain pinned `[0x05]` retired anchors across deferred
+  drains, and keep `[0x05]`/`[0x06]` recovery anchors and `sweep_pending` state
+  durable until bottom-up dead-object sweeps complete.
+- `VerMapWithProof::from_map` validates disposable trie checkpoints against
+  live branch-head reachability via fallible commit lookups, ignoring caches
+  bound to unreachable orphan or undecodable commit rows instead of panicking.
+- `DagMap` skips `Destroying` subtrees when inspecting below a prune head,
+  wipes edges and finalizes target destruction atomically with parent unlink,
+  and clears consumed discovery edges bottom-up when resuming intermediate
+  prunes.
+- `VecDex` ranks `NaN` distances last and aligns `OrdS` `Eq` with `Ord`,
+  ignores stale, duplicate, and self neighbors during node removal
+  reconnection, and rejects missing entry-point vectors and unissued or
+  vectorless fallback node metadata as `Corrupt` before publication and during
+  searches.
+- Hardened Makefile scratch-isolation checks and signal cleanup traps,
+  `tools/fmt.sh` Markdown handling, and `dagmap` benchmark background-writer
+  cleanup on panic unwind.
+
+### Changed
+
+- Aligned API rustdocs and contributor review guides for `DagMap` clone writer
+  exclusion and legacy prune recovery, `VerMap` working-edit durability,
+  `Orphan::ValueMut`/`ValueGuard`, `SlotDex::from_meta`, `VecDex` corruption
+  boundaries, and trie cache synchronization.
 
 ## [v19.0.5]
 
