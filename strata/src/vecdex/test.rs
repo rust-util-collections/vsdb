@@ -2498,6 +2498,28 @@ fn mutations_reject_wrong_stored_dimensions_before_publication() {
 }
 
 #[test]
+fn insert_rejects_a_missing_entry_point_vector_before_publication() {
+    let mut idx: VecDex<u64, L2> = VecDex::new(HnswConfig {
+        dim: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    insert_at_layer(&mut idx, 0, &[0.0, 0.0], 0);
+    assert_eq!(idx.state().entry_point, Some(0));
+
+    // The state row still names node 0, but its vector row is gone. Linking
+    // the next node through that entry cannot produce a usable graph.
+    idx.store.remove(node_key(TAG_VEC, 0));
+    let before = idx.store.iter().collect::<Vec<_>>();
+
+    assert!(matches!(
+        idx.insert(&1, &[1.0, 1.0]),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(idx.store.iter().collect::<Vec<_>>(), before);
+}
+
+#[test]
 fn pruning_and_entry_repair_propagate_stored_dimension_errors() {
     let mut idx: VecDex<u64, L2> = VecDex::new(HnswConfig {
         dim: 2,
@@ -2551,6 +2573,149 @@ fn searches_reject_corrupt_result_keys_adjacency_and_fallback_keys() {
     idx.store.remove(adj_key(0, 0));
     idx.store.insert([TAG_INFO], [0]);
     assert_corrupt(&idx, 2);
+}
+
+#[test]
+fn searches_reject_a_missing_entry_point_vector() {
+    let mut idx: VecDex<u64, L2> = VecDex::new(HnswConfig {
+        dim: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    insert_at_layer(&mut idx, 0, &[0., 0.], 0);
+    insert_at_layer(&mut idx, 1, &[1., 1.], 0);
+    let entry = idx.state().entry_point.unwrap();
+    idx.store.remove(node_key(TAG_VEC, entry));
+
+    for result in [
+        idx.search(&[0., 0.], 2),
+        idx.search_with_filter(&[0., 0.], 2, |_| true),
+        idx.search_with_raw_filter(&[0., 0.], 2, |_| true),
+    ] {
+        assert!(matches!(result, Err(VsdbError::Corrupt { .. })));
+    }
+    let reader = idx.reader();
+    let view = reader.read_view();
+    assert!(matches!(
+        view.search(&[0., 0.], 2),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        view.search_ef(&[0., 0.], 2, 4),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        view.search_with_filter(&[0., 0.], 2, |_| true),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        view.search_ef_with_raw_filter(&[0., 0.], 2, 4, |_| true),
+        Err(VsdbError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn single_node_search_rejects_a_missing_entry_point_vector() {
+    let mut idx: VecDex<u64, L2> = VecDex::new(HnswConfig {
+        dim: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    insert_at_layer(&mut idx, 0, &[0., 0.], 0);
+    assert_eq!(idx.state().entry_point, Some(0));
+    // The only node is the entry point, so every search variant has to
+    // reject the missing vector instead of returning an empty result.
+    idx.store.remove(node_key(TAG_VEC, 0));
+
+    for result in [
+        idx.search(&[0., 0.], 1),
+        idx.search_ef(&[0., 0.], 1, 4),
+        idx.search_with_filter(&[0., 0.], 1, |_| true),
+        idx.search_ef_with_filter(&[0., 0.], 1, 4, |_| true),
+        idx.search_with_raw_filter(&[0., 0.], 1, |_| true),
+        idx.search_ef_with_raw_filter(&[0., 0.], 1, 4, |_| true),
+    ] {
+        assert!(matches!(result, Err(VsdbError::Corrupt { .. })));
+    }
+    let reader = idx.reader();
+    let view = reader.read_view();
+    for result in [
+        view.search(&[0., 0.], 1),
+        view.search_ef(&[0., 0.], 1, 4),
+        view.search_with_filter(&[0., 0.], 1, |_| true),
+        view.search_ef_with_filter(&[0., 0.], 1, 4, |_| true),
+        view.search_with_raw_filter(&[0., 0.], 1, |_| true),
+        view.search_ef_with_raw_filter(&[0., 0.], 1, 4, |_| true),
+    ] {
+        assert!(matches!(result, Err(VsdbError::Corrupt { .. })));
+    }
+}
+
+#[test]
+fn searches_reject_missing_or_unissued_fallback_node_metadata() {
+    fn disconnected_index() -> (VecDex<u64, L2>, u64) {
+        let cfg = HnswConfig {
+            dim: 2,
+            m: 2,
+            m_max0: 2,
+            ef_construction: 20,
+            ef_search: 20,
+        };
+        let mut idx: VecDex<u64, L2> = VecDex::new(cfg).unwrap();
+        for (id, vec) in [
+            [80145., 73111.],
+            [55528., 77346.],
+            [80934., 2584.],
+            [67147., 58415.],
+        ]
+        .iter()
+        .enumerate()
+        {
+            insert_at_layer(&mut idx, id as u64, vec, 0);
+        }
+        let mut visited = HashSet::new();
+        let mut todo = vec![idx.state().entry_point.unwrap()];
+        while let Some(id) = todo.pop() {
+            if visited.insert(id) {
+                todo.extend(hnsw::get_neighbors(&idx.store, 0, id).unwrap());
+            }
+        }
+        assert_eq!(visited.len(), 3, "fixture must split the base graph");
+        let unreachable = (0..4).find(|id| !visited.contains(id)).unwrap();
+        (idx, unreachable)
+    }
+
+    // A live node-info row whose vector row is missing is corrupt, even
+    // when the beam can only reach it through a component restart.
+    let (mut idx, unreachable) = disconnected_index();
+    idx.store.remove(node_key(TAG_VEC, unreachable));
+    for result in [
+        idx.search_ef(&[50000., 50000.], 4, 4),
+        idx.search_ef_with_filter(&[50000., 50000.], 4, 4, |_| true),
+    ] {
+        assert!(matches!(result, Err(VsdbError::Corrupt { .. })));
+    }
+    let reader = idx.reader();
+    let view = reader.read_view();
+    assert!(matches!(
+        view.search_ef(&[50000., 50000.], 4, 4),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    drop(view);
+    drop(reader);
+
+    // A node-info row above the issued ID range cannot become a result.
+    let (mut idx, _) = disconnected_index();
+    let ghost = 99u64;
+    idx.store.insert(node_key(TAG_VEC, ghost), vec![0u8; 8]);
+    idx.store
+        .insert(node_key(TAG_NODE2KEY, ghost), encode_value(&ghost));
+    idx.store
+        .insert(node_key(TAG_INFO, ghost), encode_value(&0u8));
+    assert!(matches!(
+        idx.search_ef(&[50000., 50000.], 5, 5),
+        Err(VsdbError::Corrupt { .. })
+    ));
 }
 
 #[test]

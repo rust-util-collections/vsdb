@@ -345,20 +345,38 @@ struct Txn<'a, S> {
 
 /// Graph reads for public searches, with lazy live-node seeds for disconnected
 /// components. The persistent graph and construction-time searches are unchanged.
-struct SearchRows<'a, 'db>(&'a MapxRawReadView<'db>);
+struct SearchRows<'a, 'db> {
+    view: &'a MapxRawReadView<'db>,
+    /// Exclusive ID limit captured from the same snapshot's graph state.
+    next_node_id: u64,
+}
 
 impl AdjRead for SearchRows<'_, '_> {
     fn neighbors_into(&self, layer: u8, id: u64, out: &mut Vec<u64>) -> Result<()> {
-        self.0.neighbors_into(layer, id, out)
+        self.view.neighbors_into(layer, id, out)
     }
 
     fn fallback_nodes(&self) -> Result<Option<hnsw::NodeSeeds<'_>>> {
-        let mut rows = self.0.try_range(tag_bounds(TAG_INFO))?;
+        let mut rows = self.view.try_range(tag_bounds(TAG_INFO))?;
         Ok(Some(Box::new(std::iter::from_fn(move || {
-            rows.try_step_next().transpose().map(|row| {
-                let (key, _) = row?;
-                decode_info_key(key)
-            })
+            let row = match rows.try_step_next().transpose() {
+                Some(Ok(row)) => row,
+                Some(Err(err)) => return Some(Err(err)),
+                None => return None,
+            };
+            let (key, _) = row;
+            Some(decode_info_key(key).and_then(|id| {
+                // Every node-info row describes a live node at this
+                // snapshot: it must name an issued ID with a vector row.
+                // Stale adjacency IDs are a separate, tolerated state.
+                if id >= self.next_node_id {
+                    return Err(corrupt("VecDex node-info ID exceeds the issued range"));
+                }
+                if !self.view.try_contains_key(node_key(TAG_VEC, id))? {
+                    return Err(corrupt("missing VecDex vector for live node"));
+                }
+                Ok(id)
+            }))
         }))))
     }
 }
@@ -970,7 +988,8 @@ where
     /// # Errors
     ///
     /// Returns a dimension/capability error, a batch commit error, or
-    /// [`VsdbError::Corrupt`] when linking encounters a malformed stored row.
+    /// [`VsdbError::Corrupt`] when linking encounters a malformed or missing
+    /// stored row it requires (including the entry point's vector).
     /// Validation and preflight rejection leave state unchanged. Runtime
     /// state updates only after commit succeeds. A persistence error can
     /// leave recoverable WAL data and must not be retried automatically.
@@ -1104,6 +1123,13 @@ where
         };
         if ep == node_id {
             return Ok(());
+        }
+        // Stale adjacency IDs may legitimately name removed nodes, but the
+        // state row's entry point is live: without its vector the new node
+        // cannot be linked, and publishing the insert would preserve a
+        // graph that no traversal can enter.
+        if txn.read_vec(ep)?.is_none() {
+            return Err(corrupt("missing VecDex vector for entry point"));
         }
 
         let cur_max = txn.state.max_layer;
@@ -1671,6 +1697,12 @@ impl<K: KeyEnDe, S: Scalar> MetricSearch<S> for Search<'_, '_, K, S> {
         let Some(mut ep) = state.entry_point else {
             return Ok(Vec::new());
         };
+        // The entry point is live metadata: a state row without its vector
+        // cannot describe a usable graph. Stale adjacency IDs remain
+        // tolerated because traversal skips missing vectors.
+        if !self.view.try_contains_key(node_key(TAG_VEC, ep))? {
+            return Err(corrupt("missing VecDex vector for entry point"));
+        }
         if self.k == 0 {
             return Ok(Vec::new());
         }
@@ -1711,7 +1743,10 @@ impl<K: KeyEnDe, S: Scalar> MetricSearch<S> for Search<'_, '_, K, S> {
                     .ok_or_else(missing_key),
             }
         });
-        let graph = SearchRows(self.view);
+        let graph = SearchRows {
+            view: self.view,
+            next_node_id: state.next_node_id,
+        };
         for layer in (1..=state.max_layer).rev() {
             if let Some((_, next)) =
                 search_scored_layer(&mut distance_to, &[ep], 1, layer, self.view, None)?

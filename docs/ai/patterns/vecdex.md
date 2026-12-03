@@ -18,6 +18,11 @@ packs. Alg-4 heuristic prune. Sealed f32/f64 scalar encodings. `VecDexDyn` is a 
   smaller beams remain approximate. Mutation searches keep graph-only linking.
 
 **VD3 Maps inverse** — key↔node↔info consistent through insert/remove/compact.
+  Searches report live metadata naming a missing `[0x00]` vector row, or a
+  `[0x04]` node-info ID at or above `next_node_id`, as `Corrupt`; stale
+  non-entry adjacency IDs stay tolerated. Removal reconnects only distinct live
+  former neighbors, so a stale, duplicate or self reference cannot publish a
+  zombie adjacency row.
 
 **VD4 Input** — all vectors and queries == `meta.dim` and finite; mutations
 reject nonfinite inputs before committing. `compact()` rejects stored nonfinite
