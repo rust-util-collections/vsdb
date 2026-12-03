@@ -1946,6 +1946,38 @@ mod dirty_sync_tests {
 }
 
 #[test]
+fn corrupt_commit_row_does_not_panic_when_a_checkpoint_is_ignored() {
+    use super::{Checkpoint, MptCalc, TrieCalc, VerMapWithProof};
+    use crate::versioned::store::{COMMIT, row};
+
+    let mut map = crate::VerMap::<u32, u32>::new();
+    let branch = map.main_branch();
+    map.insert(branch, &1, &10).unwrap();
+    let commit = map.commit(branch).unwrap();
+    let root = map.get_commit(commit).unwrap().root;
+    let trie = MptCalc::from_entries(map.snapshot(branch).unwrap().raw_iter()).unwrap();
+    trie.save_checkpoint(
+        &map.namespace().system_dir(),
+        Checkpoint {
+            universe: map.namespace().universe_id(),
+            map: map.instance_id(),
+            commit: commit.raw(),
+            tree_root: root,
+        },
+    )
+    .unwrap();
+
+    // The row stays present so a cache-binding check reaches it, but it can
+    // no longer be parsed as the commit the checkpoint names.
+    let mut batch = map.tree.nodes.batch();
+    batch.insert(row(COMMIT, commit.raw()), b"broken".to_vec());
+    batch.commit().unwrap();
+
+    let mut wrapper = VerMapWithProof::<u32, u32, MptCalc>::from_map(map);
+    assert!(wrapper.merkle_root(branch).is_err());
+}
+
+#[test]
 fn foreign_checkpoint_is_ignored_even_when_commit_numbers_match() {
     use super::{MptCalc, VerMapWithProof};
     let mut a = VerMapWithProof::<u32, u32, MptCalc>::new();
