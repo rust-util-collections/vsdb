@@ -74,12 +74,7 @@ selection with `allow_implicit_invocation: false`.
 
 ### Shared skill guidance
 
-- Start with the [workflow policy](docs/ai/workflow-policy.md) for preflight and worktree ownership and [maintenance scope](docs/ai/workflow-policy.md#maintenance-scope).
-- Use the [subsystem map](docs/ai/review-core.md#subsystem-map) to trace a change
-  through the MMDB adapter and its collection callers. The
-  [commit protocol](docs/ai/commit-protocol.md#per-unit-validate-and-commit)
-  names focused tests for these boundaries.
-- Use the [compatibility policy](docs/ai/compatibility-policy.md) for toolchain, public API and wire-format decisions. The [commit protocol](docs/ai/commit-protocol.md) covers per-unit checks and the final gate, lockstep bump, CHANGELOG and local annotated tag for commit-producing skills.
+See the [VSDB skill rules](.agents/skill-rules/) for test isolation, operation-specific review and release checks.
 
 ## Conventions
 
