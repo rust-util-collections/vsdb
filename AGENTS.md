@@ -66,10 +66,11 @@ selection with `allow_implicit_invocation: false`.
 | Skill | Input | Result |
 | --- | --- | --- |
 | [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) | All project documentation by default, or selected paths. | Consolidates guides and skill instructions and corrects stale references in the working tree. |
-| [`$x-review`](.agents/skills/x-review/SKILL.md) | Latest commit by default, or a count, hash, range, `staged`, `worktree` or `all`. Optional `--fix`. | Reviews regressions and reconciles the audit registry. Only `--fix` edits code. |
-| [`$x-fix`](.agents/skills/x-fix/SKILL.md) | Open findings in the [audit registry](docs/audit.md). Takes no arguments. | Verifies and resolves entries, with one local commit per root cause. |
-| [`$x-commit`](.agents/skills/x-commit/SKILL.md) | Intended worktree changes, optionally restricted by Git pathspecs. | Reviews, fixes, validates and commits the intended units. Unfixed defects go to the registry. |
+| [`$x-review`](.agents/skills/x-review/SKILL.md) | Latest commit by default, or a count, hash, range, `staged`, `worktree` or `all`. | Reports verified regressions in the response. |
+| [`$x-fix`](.agents/skills/x-fix/SKILL.md) | Open findings in the [audit registry](docs/audit.md) or a selected review finding. | Verifies and resolves entries, with one local commit per root cause. |
+| [`$x-commit`](.agents/skills/x-commit/SKILL.md) | Intended worktree changes, optionally restricted by Git pathspecs. | Validates and commits the intended units. Unfixed defects go to the registry. |
 | [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) | Same review scopes as `$x-review`. Takes one scope at most. | Checks documentation first, reviews the scope, fixes confirmed defects and creates local commits. The `staged` and `worktree` scopes also commit the selected work. |
+| [`$x-tidy-code`](.agents/skills/x-tidy-code/SKILL.md) | A path, crate/module, or nothing for the whole workspace. | Extracts duplicated code to its owner and reports the net duplication change. |
 
 ### Shared skill guidance
 

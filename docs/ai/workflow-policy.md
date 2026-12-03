@@ -54,8 +54,8 @@ Dirty tree OK; clear ownership required.
 
 - No `stash` / `clean` / `checkout --` / `restore` / destructive `reset` to fake a clean tree.
 - Never touch unrelated baseline (revert, overwrite, stage, commit).
-- `docs/audit.md` is the registry exception: every skill may update it, including a
-  read-only review. That is not a code write. Merge; do not revert unrelated edits there.
+- Standalone reviews report findings in the response. Preserve unrelated registry
+  edits when recording a disposition during a repair or commit.
 - If a needed fix overlaps baseline and cannot be separated safely → stop and report.
 - Review agents read-only. Parallelism: investigation/validation only. Edits and
   commits on one tree: sequential.

@@ -1,67 +1,70 @@
 ---
 name: x-fix
-description: Fix confirmed VSDB correctness and compatibility defects recorded in docs/audit.md, with one defect per validated local commit. Use only when the user explicitly invokes $x-fix.
+description: Resolve selected review findings or open audit entries, one root cause per validated local commit. Use only when the user explicitly invokes $x-fix.
 ---
 
-# Fix Recorded VSDB Defects
+# Repair selected findings
 
-Resolve repository paths from the Git root; Markdown links are relative to
-this file. Read invocation arguments from the user prompt.
+Resolve all paths from the Git top level; Markdown links are relative to this
+file. Read the invocation arguments from the user prompt.
 
-Clear actionable `docs/audit.md` Open → self-review → local commits. Do not push
-unless the user explicitly requests it.
-No autonomous major. User-invoked only. New commits only.
+Recheck each selected finding, repair its root cause and commit the validated fix
+locally. Follow the repository's policy for any required version update or local tag.
 
-Follow the [maintenance scope](../../../docs/ai/workflow-policy.md#maintenance-scope). Verify each
-recorded defect against the current Rust implementation before changing code.
+Registry path: `docs/audit.md` unless the project instructions name another.
 
 ## Input
 
-None. Non-empty argument text → reject; never guess a filter.
+With an explicit review finding, use the report as input and match any existing
+registry entry. Otherwise select the open audit entries, optionally narrowed
+by finding ID or path. An absent registry leaves explicitly supplied findings
+actionable. Reject unknown options and preserve the selected scope.
 
-## Setup
+## Preflight
 
-Run the [worktree preflight](../../../docs/ai/workflow-policy.md#1-preflight) and start the [invocation ledger](../../../docs/ai/commit-protocol.md#invocation-ledger). Apply the [review core](../../../docs/ai/review-core.md#1-context) and the [compatibility policy](../../../docs/ai/compatibility-policy.md) to each Open entry. Freeze paths as work proceeds. When Open is empty, continue at step 4 if a bump or tag is owed. With neither pending, report “nothing to fix”.
+Run `git status --short --branch` and record the staged, unstaged, and
+untracked baseline plus the starting `HEAD`. Freeze each unit's paths before
+editing and preserve unrelated changes. Follow any existing registry rules.
+With an empty selection, finish any version step owed under repository policy.
 
 ## Protocol
 
-### 1. Triage (CRITICAL → LOW)
+1. **Triage.** Work entries in severity order. For each: read the current
+   implementation, its callers, tests, and the applicable contracts; reproduce
+   the defect from current code; dedupe entries that share a root cause;
+   remove entries the current code disproves or already fixed, stating the
+   evidence.
+2. **Verify the trigger.** For a behavior fix, run a focused regression against
+   the unfixed code first. For a documentation finding, check the claim, link
+   or example against its source. If a race or crash window cannot be reproduced
+   deterministically, say "traced, not reproduced" in the commit message
+   instead of claiming a reproduction.
+3. **Fix the root cause.** Keep the fix minimal. Check error chains, cleanup
+   paths, feature gates, and compatibility (public API, persisted or wire
+   format). Never silently accept a breaking change: leave the entry `Open`
+   and report it for the user's decision.
+4. **One finding → one commit.** The unit is the code fix, its regression
+   test, the affected documentation, and the disposition of any matching registry entry.
+   Verify the repair with the focused regression and applicable checks before
+   staging the exact paths, inspecting the staged diff, and committing. Registry-only
+   dispositions (Won't Fix, pruning) form a separate documentation commit when
+   no code change accompanies them.
+5. **Dispositions.** `Won't Fix` requires a confirmed real defect plus a
+   concrete reason the safe fix is disproportionate; missing evidence, failed
+   validation, or ownership overlap is a blocker that leaves the entry `Open`,
+   not a disposition. Continue with independent safe units.
+6. **Self-review.** Re-review `starting_HEAD..HEAD` and the uncommitted
+   in-scope paths with the same evidence standard. A newly confirmed defect
+   enters this loop when in scope. Track outstanding findings in the existing
+   registry or, if none exists, in the report.
+7. **Final gate.** Run the repository checks for the affected surface once
+   on the final state, then complete the owed version or release
+   step exactly as the repository's policy requires. Reuse checks that already
+   passed on identical state. If a gate is blocked, keep the validated commits
+   and report the remaining work and any owed version step.
 
-Per entry before edit: code/callers/tests + guides (+ [design-patterns.md](../../../docs/ai/design-patterns.md)
-if design); reproduce from current code; dedupe root causes; disproven → remove
-the entry with refutation evidence; real and disproportionate to fix safely →
-Won't Fix + reason. A break the user has not
-accepted → leave Open; do not ship it. Missing evidence, failed validation, or
-ownership overlap is a blocker, not a disposition: leave Open.
+## Report
 
-### 2. One finding → one commit (blocking)
-
-1. Root-cause fix + focused regression.
-2. Use the [subsystem map](../../../docs/ai/review-core.md#subsystem-map) to
-   inspect sibling callers of the fixed operation. For a staged mutation,
-   check which rows and allocator state survive a failure.
-3. Drop that Open entry (code + tests + migration docs + registry = unit).
-4. Per-unit validation ([commit-protocol.md](../../../docs/ai/commit-protocol.md)).
-5. Stage freeze + fix paths; inspect cached; commit before next.
-
-Registry-only disposition = one unit. Same root cause may batch symptoms. Mutating
-agents never parallel (read/validate may).
-
-### 3. Self-review
-
-Review `starting_HEAD..HEAD` + this invocation’s uncommitted paths with
-`review-core.md` §3 evidence and the FP guide; registry per §5.
-New confirmed → Open → same one-finding loop. Stop on no-progress or baseline overlap.
-
-### 4. Final gate, version, and tag
-
-[commit-protocol.md](../../../docs/ai/commit-protocol.md) governs the final gate,
-owed bump, and local annotated release tag. Bump after the required checks pass
-and the in-scope Open list is clear. No autonomous major.
-If blocked, retain validated local commits and report remaining Open findings
-and any owed bump or tag.
-
-## Output
-
-Dispositions, fixes, disproven entries removed / Won't Fix, validations,
-compatibility, hashes/subjects, version, release tag, baseline left alone.
+Dispositions, fixes, disproven entries removed, `Won't Fix` justifications,
+validation run, compatibility impact, commit hashes and subjects, version
+outcome, and the baseline left untouched.

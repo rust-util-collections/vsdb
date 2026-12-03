@@ -1,15 +1,58 @@
 ---
 name: x-tidy-docs
-description: Reconcile VSDB guides, examples and project skill instructions when consolidating duplicate material or correcting stale claims and links. Use only when the user explicitly invokes $x-tidy-docs.
+description: Reconcile repository documentation, examples, and skill metadata with the code and contracts they describe. Use only when the user explicitly invokes $x-tidy-docs.
 ---
 
-# Tidy VSDB documentation
+# Tidy documentation
 
-Use `$x-tidy-docs [path ...]`. With no paths, inventory tracked guides, crate documentation, project skills and their UI metadata. Include intended new documents. With paths, follow those topics and their incoming references. Record the [worktree baseline](../../../docs/ai/workflow-policy.md#1-preflight) before editing. Standalone cleanup leaves edits in the working tree.
+Resolve all paths from the Git top level; Markdown links are relative to this
+file. Read the invocation arguments from the user prompt.
 
-1. Start with the [documentation index](../../../docs/README.md). Keep raw storage contracts in the [core API guide](../../../core/docs/api.md), typed collection semantics with the [strata guides](../../../strata/README.md), and deployment and upgrade instructions in the [operations guides](../../../docs/README.md#operate-a-database). Preserve the measured revision, configuration and limits of [historical evaluations](../../../docs/evaluations/README.md).
-2. Trace a claim through the relevant crate, examples and tests. For a collection handle or persisted-format change, check the documented [compatibility rules](../../../docs/ai/compatibility-policy.md) and the decoder or fixture. Distinguish the visibility of a batch from its durability after reopen. If the implementation contradicts an intended guarantee, report the discrepancy for review before changing the guarantee.
-3. Keep each explanation with the guide that owns the topic. Replace duplicate instructions with links. Check references in Markdown, rustdoc includes, manifests, scripts and skill prompts before moving or removing a page. Preserve runnable examples, fixtures and reproduction steps. Keep shared contributor rules in `docs/ai/` and invocation-specific steps in their skill.
-4. Verify changed relative links and heading anchors, check affected examples against their source, and parse changed skill metadata. Report what moved or changed and any unresolved claim.
+Documentation-only workflow. It may delete, rewrite, and move documentation
+and must update every incoming reference in the same change. It does not
+commit, push, or bump a version; a composing workflow owns those.
 
-During an overhaul, use its frozen snapshot, ownership and validation rules. Record documentation repairs in its existing ledger for the fix phase.
+## Input
+
+Optional paths. With no paths, inventory all tracked documentation: the root
+README and contributor guidance, the documentation tree, examples, and project
+skill instructions with their UI metadata, and include intended new documents.
+With paths, follow those topics and their incoming references.
+
+## Preflight
+
+Run `git status --short --branch` and record the baseline; freeze the
+documented paths this pass may change and preserve unrelated edits. Identify
+the documentation's owner — the guide or contract that is authoritative for
+each topic — before editing.
+
+## Protocol
+
+1. **Inventory.** Start at the documentation index or map. List each page, its
+   owning topic, and its intended readers. Mark stale, duplicated, orphaned,
+   and unreferenced pages, and list intended new ones.
+2. **Verify claims.** Check every disputed statement against its source: the
+   implementation, the tests, the manifests and build files, recorded
+   measurements, and the contracts. Preserve the measured revision,
+   configuration, units, and limits of historical results; do not restate old
+   results as current guarantees. When the implementation contradicts an
+   intended guarantee, report the discrepancy for review instead of silently
+   rewriting the guarantee.
+3. **Consolidate at the owner.** Keep each explanation with the page that owns
+   the topic and replace duplicated instructions elsewhere with links. Remove
+   obsolete material only after checking every caller: Markdown links and
+   anchors, doc includes, manifest and build paths, scripts, and skill prompts.
+   Update navigation, incoming paths, and heading anchors in the same change.
+4. **Preserve executables.** Keep runnable examples, fixtures, reproduction
+   steps, and exact identifiers (paths, flags, version strings, API names) that
+   a reader needs to reproduce a result.
+5. **Validate.** Run `git diff --check`; resolve every changed relative link
+   and `#anchor`; check affected examples against their source or a real
+   command; validate changed YAML front matter and skill metadata. Report what
+   moved or changed and any claim that still lacks evidence.
+
+## Stop conditions
+
+Stop when a page's owner is ambiguous, when a stale claim cannot be verified
+against current code, or when a consolidation would move content required by a
+contract into a page that does not own it. Report rather than guess.

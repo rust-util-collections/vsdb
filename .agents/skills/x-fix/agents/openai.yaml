@@ -1,5 +1,6 @@
 interface:
-  display_name: "VSDB Fix"
-  short_description: "Resolve Open VSDB audit findings in validated local commits"
+  display_name: "vsdb Fix"
+  short_description: "Repair selected findings in validated local commits"
+  default_prompt: "Use $x-fix to repair selected findings in validated local commits in this repository."
 policy:
   allow_implicit_invocation: false

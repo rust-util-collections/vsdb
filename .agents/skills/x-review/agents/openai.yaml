@@ -1,5 +1,6 @@
 interface:
-  display_name: "VSDB Review"
-  short_description: "Review scoped VSDB defects and reconcile the audit registry"
+  display_name: "vsdb Review"
+  short_description: "Report verified defects in the selected Git scope"
+  default_prompt: "Use $x-review to report verified defects in the selected git scope in this repository."
 policy:
   allow_implicit_invocation: false
