@@ -3205,9 +3205,9 @@ fn all_six_live_search_variants_match_captured_view_and_isolate_later_writes() {
     let query = [40.5f32, 0.25, 6.75, 1.0];
     let k = 6;
     let ef = 128;
-    let typed_pred = |key: &u32| key % 3 == 0;
+    let typed_pred = |key: &u32| key.is_multiple_of(3);
     let allowed_raw: std::collections::HashSet<Vec<u8>> = (0..128u32)
-        .filter(|key| key % 3 == 0)
+        .filter(|key| key.is_multiple_of(3))
         .map(|key| key.encode_key())
         .collect();
     let raw_pred = |raw: &[u8]| allowed_raw.contains(raw);

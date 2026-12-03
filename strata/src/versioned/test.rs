@@ -7555,7 +7555,7 @@ fn failed_anchor_sweep_preserves_ambiguous_staged_until_recovery() {
     // `ambiguous_staged` request and the durable `[0x06]` anchors survive the
     // abandoned bulk load.
     let bad_commit = super::store::row(COMMIT, 999_999);
-    map.tree.nodes.insert(&bad_commit, [0xff; 3]);
+    map.tree.nodes.insert(bad_commit, [0xff; 3]);
     fail_next_staged_cleanup();
     let input = (0..1_100)
         .map(|i| (i, vec![i as u8; 16_384]))
@@ -7564,7 +7564,7 @@ fn failed_anchor_sweep_preserves_ambiguous_staged_until_recovery() {
         map.bulk_load(main, input),
         Err(VsdbError::InvalidConfig { .. })
     ));
-    map.tree.nodes.remove(&bad_commit);
+    map.tree.nodes.remove(bad_commit);
     assert!(map.records(super::store::STAGE).next().is_some());
     assert!(map.tree.has_ambiguous_staged());
 

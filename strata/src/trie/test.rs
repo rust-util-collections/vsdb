@@ -1970,7 +1970,7 @@ fn corrupt_commit_row_does_not_panic_when_a_checkpoint_is_ignored() {
     // The row stays present so a cache-binding check reaches it, but it can
     // no longer be parsed as the commit the checkpoint names.
     let mut batch = map.tree.nodes.batch();
-    batch.insert(row(COMMIT, commit.raw()), b"broken".to_vec());
+    batch.insert(row(COMMIT, commit.raw()), b"broken");
     batch.commit().unwrap();
 
     let mut wrapper = VerMapWithProof::<u32, u32, MptCalc>::from_map(map);
