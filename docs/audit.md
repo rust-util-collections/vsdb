@@ -11,12 +11,7 @@
 
 ## Open
 
-### [LOW] docs: the changelog preamble still names the official latest stable toolchain
-
-- **Where**: `CHANGELOG.md` (paragraph above the release sections)
-- **What**: The live preamble says current development uses the official latest stable Rust, while the [toolchain policy](ai/compatibility-policy.md#rust-toolchain) says to use the host's installed toolchain as-is and never check for or update to a newer release. A contributor reading the changelog can select or update a toolchain the policy forbids.
-- **Why**: The policy change updated `AGENTS.md`, `docs/ai/`, the CI workflow and the evaluation drivers but left this current-policy sentence untouched. The release-file ownership rule keeps the sentence out of ordinary units.
-- **Suggested fix**: Reword the preamble to "the host's installed Rust toolchain" in the release commit that next touches `CHANGELOG.md`; no code or persisted-format change.
+None.
 
 ## Won't Fix
 
