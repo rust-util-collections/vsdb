@@ -48,10 +48,11 @@ always covers the scope that was asked for, never a stand-in for it.
 Resolve revisions as commits with `git rev-parse --verify --end-of-options`
 and a quoted commit expression. Use the repository's scope conventions for
 ambiguous numeric names. For a count, `git rev-list --first-parent --count HEAD`
-gives the available history. Use `HEAD~N` only when that count exceeds N; when
-the count is less than or equal to N, the requested scope does not exist and the
-review stops per the rule above. For a historical selection, distinguish a
-still-present regression from one already repaired at HEAD.
+gives the available history. A count N is valid when 1 ≤ N ≤ that count; when N
+equals the count, the oldest selected commit is the root and the comparison base
+is the empty tree. When N exceeds the count, the requested scope does not exist
+and the review stops per the rule above. For a historical selection, distinguish
+a still-present regression from one already repaired at HEAD.
 
 ## Review and report
 
