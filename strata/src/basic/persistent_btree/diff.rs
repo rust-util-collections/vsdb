@@ -72,12 +72,19 @@ impl PersistentBTree {
         })
     }
 
-    /// Shared roots compare in constant time. Stop at the first changed entry.
+    /// Shared roots compare in constant time after checking the shared spine.
+    /// Stop at the first changed entry.
     pub(crate) fn differs(&self, old: NodeId, new: NodeId) -> Result<bool> {
-        if old == EMPTY_ROOT || new == EMPTY_ROOT {
-            if old == new {
-                return Ok(false);
+        if old == new {
+            // A clean branch shares its committed root. Confirm its leftmost
+            // spine is readable before reporting it clean; otherwise a missing
+            // or malformed root would be masked as an ordinary no-change.
+            if old != EMPTY_ROOT {
+                self.height(old)?;
             }
+            return Ok(false);
+        }
+        if old == EMPTY_ROOT || new == EMPTY_ROOT {
             // The populated side must still be readable. Without this walk an
             // unreadable or malformed working root would be reported as an
             // ordinary uncommitted difference instead of a storage error.

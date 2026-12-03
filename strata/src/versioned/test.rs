@@ -1861,6 +1861,23 @@ fn has_uncommitted_reports_a_missing_working_root_page() {
     assert!(matches!(error, VsdbError::Corrupt { .. }), "{error:?}");
 }
 
+#[test]
+fn has_uncommitted_reports_a_missing_shared_root_page() {
+    use crate::basic::persistent_btree::object_key;
+
+    let mut map = VerMap::<u64, u64>::new();
+    let branch = map.main_branch();
+    map.insert(branch, &1, &7).unwrap();
+    map.commit(branch).unwrap();
+    let head = map.get_branch(branch).unwrap();
+    let committed = map.get_commit(head.head).unwrap();
+    assert_eq!(head.dirty_root, committed.root);
+    map.tree.nodes.remove(object_key(head.dirty_root));
+
+    let error = map.has_uncommitted(branch).unwrap_err();
+    assert!(matches!(error, VsdbError::Corrupt { .. }), "{error:?}");
+}
+
 // --- range ---
 
 #[test]
