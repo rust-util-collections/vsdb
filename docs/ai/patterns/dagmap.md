@@ -31,15 +31,18 @@
   The marker retains the original owner and root identities. Retrying on
   the head completes marker publication before wiping local data. Keep
   discovery edges until the data pass completes. Fence the single shard
-  before return. A prune entering at a live ancestor resumes an unmarked
-  prune left by earlier releases when a live descendant's edge names a
-  child already registered on or moved to the root. A line that an earlier
-  release marked only in part is
+  before return. A prune entering at a live ancestor below the root resumes
+  an unmarked prune left by earlier releases when a live descendant's edge
+  names a child already registered on or moved to the root; entering at the
+  root itself is a no-op, so retry the saved original head. A line that an
+  earlier release marked only in part is
   finished from its deepest marked node and folded again in the same kind
   of batch, keeping edits and children added to its unmarked nodes. The
   unmarked resume likewise keeps live children of the node the caller
   selected and of the consumed segment, reparenting them to the root; only
-  ancestors above the selected node keep the side-branch sweep.
+  ancestors above the selected node keep the side-branch sweep. Only one
+  attributable interrupted line can be resumed: overlapping unmarked folds
+  left by earlier releases are not distinguishable from side branches.
 - Destroy marks and wipes owned descendants with discovery edges intact.
   Finish descendant registries before unlinking the target. A retried
   destroy can use the owner saved in its destroying state.

@@ -15,12 +15,14 @@ impl RawValueSlot for mapx_raw::ValueMut<'_> {
 
 /// A decoded value held for editing.
 ///
-/// Edits are written back when the guard drops. A panic that began after the
-/// guard was created and is still unwinding at its drop discards the edit
-/// instead of persisting a half-done value. A guard created during an unwind
-/// — for example inside a destructor — writes back normally. A panic the
-/// caller catches while the guard remains alive cannot be observed by the
-/// guard, so its later drop writes the edit back normally.
+/// This guard writes edits made through its mutable dereference back to disk
+/// when it is dropped, and a guard for a vacant key also inserts its initial
+/// value when the caller never mutates it. A panic that began after the guard
+/// was created and is still unwinding at its drop discards the edit instead of
+/// persisting a half-done value. A guard created during an unwind — for
+/// example inside a destructor — writes back normally. A panic the caller
+/// catches while the guard remains alive cannot be observed by the guard, so
+/// its later drop writes the edit back normally.
 #[derive(Debug)]
 pub struct ValueGuard<V: ValueEnDe, S: RawValueSlot> {
     value: Option<V>,

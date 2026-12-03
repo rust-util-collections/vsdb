@@ -19,7 +19,9 @@ Compress extension paths fully, including consecutive bare extensions.
 
 **T5 Cache binding** — check universe, map identity, commit and B+ tree root.
 Keep independent committed and working candidate roots. Changing map identity
-invalidates both cached states. Verify a historical commit is still live before
+invalidates both cached states at the next synchronization (`merkle_root`,
+`merkle_root_at_commit` or `save_cache`); raw `prove`/`prove_key` serve the
+last synchronized view. Verify a historical commit is still live before
 serving it. Save only when explicitly checkpointing. The working cursor holds
 a lease on the last hashed dirty root. Successive changes on the same branch
 can stream the diff from that root in chunks. A high-churn rebuild and a

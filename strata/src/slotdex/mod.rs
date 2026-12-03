@@ -541,8 +541,8 @@ where
     /// Recovers a `SlotDex` instance from previously saved metadata.
     ///
     /// Restores runtime caches from persisted rows and counts. Each mutation
-    /// or bulk-insert chunk commits those rows together; recovery does not
-    /// rebuild persistent counts.
+    /// or whole [`insert_batch`](Self::insert_batch) call commits those rows
+    /// together; recovery does not rebuild persistent counts.
     ///
     /// Restored aliases can read concurrently. Externally serialize writers;
     /// restoring a fresh handle gives it the latest writer generation.

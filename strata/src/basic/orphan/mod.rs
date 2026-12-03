@@ -383,8 +383,8 @@ impl_ops!(@Neg, neg, -);
 
 /// A mutable reference to the value of an `Orphan`.
 ///
-/// This struct is returned by `get_mut()` and ensures that any changes to the
-/// value are written back to disk when it is dropped. A panic that began
+/// This struct is returned by `get_mut()` and writes edits made through its
+/// mutable dereference back to disk when it is dropped. A panic that began
 /// after the guard was created and is still unwinding at its drop discards
 /// the edit instead. A guard created during an unwind — for example inside a
 /// destructor — writes back normally, and a panic the caller catches while
