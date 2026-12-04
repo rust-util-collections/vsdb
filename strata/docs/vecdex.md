@@ -170,8 +170,8 @@ type and metric parameters from the stored schema.
 
 Each mutation or bulk-insert chunk stages related rows in one atomic batch.
 Node IDs increase across clear, compaction and key replacement. A point
-lookup can therefore read the key mapping and immutable vector with two
-ordinary reads. Traversals capture the graph at one engine sequence number.
+lookup reads the key mapping and immutable vector from one committed
+snapshot. Traversals capture the graph at one engine sequence number.
 Construction caches at most 32 MiB of decoded vectors per transaction.
 Compaction still stages the full replacement graph in memory.
 

@@ -626,9 +626,9 @@ fn encode_value<T: ValueEnDe>(v: &T) -> Vec<u8> {
 /// onto the same graph. Serialize all writers to that graph, including
 /// writers using distinct restored handles. Sequential writers see each
 /// other's committed state. Readers can query while a writer runs.
-/// Searches and iteration use a single engine snapshot. Point lookups use
-/// never-reused node IDs and can return `None` if a concurrent write removes
-/// the referenced vector.
+/// Searches and iteration use a single engine snapshot. Point lookups also
+/// read one committed snapshot, so a key's forward mapping and vector always
+/// describe the same committed state.
 pub struct VecDex<K, D, S: Scalar = f32>
 where
     K: KeyEnDe,
@@ -907,11 +907,18 @@ where
 
     /// Returns the vector associated with the given key, if it exists.
     ///
+    /// The forward mapping and the vector are read from one committed
+    /// snapshot, so a concurrent atomic replacement cannot return `None`
+    /// for a key that remains present.
+    ///
     /// Panics if the stored forward mapping or vector has an invalid width.
     pub fn get(&self, key: &K) -> Option<Vec<S>> {
-        let node_id = decode_node_id(&self.store.get(user_key(&key.encode_key()))?)
+        let view = self.store.read_view();
+        let node_id = decode_node_id(&view.get(user_key(&key.encode_key()))?)
             .expect("VecDex: corrupt forward mapping");
-        self.store.get(node_key(TAG_VEC, node_id)).map(|raw| {
+        #[cfg(test)]
+        test::after_forward_lookup();
+        view.get(node_key(TAG_VEC, node_id)).map(|raw| {
             decode_vector(&raw, self.config.dim).expect("VecDex: corrupt vector")
         })
     }

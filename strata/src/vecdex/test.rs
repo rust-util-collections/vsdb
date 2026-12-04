@@ -3505,3 +3505,56 @@ fn mutations_propagate_os_randomness_failure_without_publishing() {
         assert_eq!(index.get(&key), Some(vec![key as f32, 0.0]));
     }
 }
+
+#[test]
+fn get_reads_the_forward_mapping_and_vector_from_one_snapshot() {
+    use std::sync::mpsc;
+
+    let mut index = VecDexL2::<u32>::new(HnswConfig {
+        dim: 2,
+        m: 4,
+        m_max0: 8,
+        ef_construction: 8,
+        ef_search: 8,
+    })
+    .unwrap();
+    index.insert(&7, &[0.0, 1.0]).unwrap();
+    let alias = VecDexL2::<u32>::from_meta(index.save_meta().unwrap()).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        set_after_forward_lookup(Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+        })));
+        let value = alias.get(&7);
+        set_after_forward_lookup(None);
+        value
+    });
+
+    entered_rx.recv().unwrap();
+    // The replacement deletes the old immutable vector in one atomic batch
+    // after the reader captured its forward mapping. A two-read lookup would
+    // observe the new mapping state only in its second read and return None.
+    index.insert(&7, &[2.0, -2.0]).unwrap();
+    resume_tx.send(()).unwrap();
+
+    assert_eq!(handle.join().unwrap(), Some(vec![0.0, 1.0]));
+    assert_eq!(index.get(&7), Some(vec![2.0, -2.0]));
+}
+
+thread_local! {
+    static AFTER_FORWARD_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn after_forward_lookup() {
+    if let Some(hook) = AFTER_FORWARD_LOOKUP.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+pub(super) fn set_after_forward_lookup(hook: Option<Box<dyn FnOnce()>>) {
+    AFTER_FORWARD_LOOKUP.with(|slot| *slot.borrow_mut() = hook);
+}
