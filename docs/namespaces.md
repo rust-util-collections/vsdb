@@ -16,7 +16,9 @@ persists it for subsequent opens.
 `new_in(&ns)` places a new collection in the supplied namespace.
 `ns.scope(|| ...)` selects it for new handles on the current thread for the
 duration of the closure. Scopes nest and restore the previous scope on
-unwind. Reads, writes and restores use the namespace recorded in the handle.
+unwind, including inside a thread-local finalizer that runs after the
+thread's ambient stack was torn down. Reads, writes and restores use the
+namespace recorded in the handle.
 
 ```rust,no_run
 use vsdb::{Mapx, Namespace, NamespaceOpts};

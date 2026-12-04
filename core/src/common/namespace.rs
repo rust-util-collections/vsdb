@@ -36,14 +36,14 @@ use crate::common::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fmt, fs, io,
     path::{Component, Path, PathBuf},
     str::FromStr,
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -301,10 +301,47 @@ static OPEN_NAMESPACES: LazyLock<Mutex<HashMap<NsId, Namespace>>> =
 static DEFAULT_NS: OnceLock<Namespace> = OnceLock::new();
 static DEFAULT_INIT: Mutex<()> = Mutex::new(());
 static REGISTRY_DIR_UNSYNCED: AtomicBool = AtomicBool::new(false);
+/// Counts default-namespace open attempts so a test can prove
+/// [`Namespace::current`] does not retry opening after a failure.
+#[cfg(test)]
+static DEFAULT_NS_OPEN_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// The ambient-placement stack driven by [`Namespace::scope`].
     static NS_STACK: RefCell<Vec<Namespace>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Fallback ambient-placement stacks keyed by a destructor-free thread id.
+///
+/// A thread-local finalizer can run after [`NS_STACK`]'s TLS destructor.
+/// Constructors invoked there still need the requested placement, so
+/// `scope` records the frame here when the ordinary stack is unavailable.
+/// Entries are removed as soon as their last frame is popped.
+static TEARDOWN_NS_STACKS: LazyLock<Mutex<HashMap<u64, Vec<Namespace>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Allocates keys for [`TEARDOWN_NS_STACKS`]; zero means "unassigned".
+static NEXT_TEARDOWN_STACK: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Destructor-free key for [`TEARDOWN_NS_STACKS`]. A `const`-initialized
+    /// `Cell` has no drop glue, so it stays readable after TLS teardown.
+    static TEARDOWN_STACK_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns this thread's fallback-stack key, allocating it on first use.
+/// `None` when even the destructor-free cell is unavailable.
+fn teardown_stack_key() -> Option<u64> {
+    TEARDOWN_STACK_ID
+        .try_with(|cell| {
+            let mut key = cell.get();
+            if key == 0 {
+                key = NEXT_TEARDOWN_STACK.fetch_add(1, Ordering::Relaxed);
+                cell.set(key);
+            }
+            key
+        })
+        .ok()
 }
 
 const REGISTRY_MAGIC: &[u8; 8] = b"VSNREG02";
@@ -968,6 +1005,8 @@ impl Namespace {
     }
 
     fn try_default_ns() -> Result<Namespace> {
+        #[cfg(test)]
+        DEFAULT_NS_OPEN_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         if let Some(ns) = DEFAULT_NS.get() {
             return Ok(ns.clone());
         }
@@ -1209,27 +1248,102 @@ impl Namespace {
     /// take the namespace from the handle/meta itself). Thread-local
     /// and nestable; popped on unwind; **not inherited by spawned
     /// threads** (pass handles or use `new_in` across threads).
+    ///
+    /// A thread-local finalizer can run after the ambient stack's TLS
+    /// destructor. Placement then uses a per-thread fallback stack that
+    /// remains available during teardown, so constructors still land in
+    /// the requested namespace instead of silently using the default.
+    ///
+    /// # Panics
+    ///
+    /// Panics before invoking `f` when placement cannot be recorded at
+    /// all, rather than silently running `f` in another namespace.
     pub fn scope<R>(&self, f: impl FnOnce() -> R) -> R {
-        /// Popped on drop so a panic inside `f` unwinds the stack too.
-        struct PopGuard;
+        /// Pops the pushed frame on drop so a panic inside `f` unwinds
+        /// the stack too.
+        struct PopGuard {
+            teardown_key: Option<u64>,
+        }
         impl Drop for PopGuard {
             fn drop(&mut self) {
-                NS_STACK.with(|s| {
-                    s.borrow_mut().pop();
-                });
+                match self.teardown_key {
+                    None => {
+                        let _ = NS_STACK.try_with(|s| {
+                            s.borrow_mut().pop();
+                        });
+                    }
+                    Some(key) => {
+                        let mut stacks = TEARDOWN_NS_STACKS.lock();
+                        if let Some(stack) = stacks.get_mut(&key) {
+                            stack.pop();
+                            if stack.is_empty() {
+                                stacks.remove(&key);
+                            }
+                        }
+                    }
+                }
             }
         }
-        NS_STACK.with(|s| s.borrow_mut().push(self.clone()));
-        let _guard = PopGuard;
+        let guard = match NS_STACK.try_with(|s| s.borrow_mut().push(self.clone())) {
+            Ok(()) => PopGuard { teardown_key: None },
+            Err(_) => {
+                // The ordinary stack was already destroyed by TLS
+                // teardown. Fall back to the destructor-free stack so the
+                // requested placement is preserved.
+                let key = teardown_stack_key().unwrap_or_else(|| {
+                    panic!(
+                        "vsdb: namespace scope cannot be installed during \
+                         thread teardown"
+                    )
+                });
+                TEARDOWN_NS_STACKS
+                    .lock()
+                    .entry(key)
+                    .or_default()
+                    .push(self.clone());
+                PopGuard {
+                    teardown_key: Some(key),
+                }
+            }
+        };
+        let _guard = guard;
         f()
+    }
+
+    /// Fallible form of [`current`](Self::current).
+    ///
+    /// Selects the same ambient namespace, but returns the default
+    /// namespace's open error instead of panicking. A thread whose scope
+    /// stack was already destroyed consults its teardown fallback stack
+    /// before defaulting to the default namespace.
+    #[doc(hidden)]
+    pub fn try_current() -> Result<Namespace> {
+        match NS_STACK.try_with(|s| s.borrow().last().cloned()) {
+            Ok(Some(ns)) => Ok(ns),
+            Ok(None) => Self::try_default_ns(),
+            Err(_) => {
+                let fallback = teardown_stack_key().and_then(|key| {
+                    TEARDOWN_NS_STACKS
+                        .lock()
+                        .get(&key)
+                        .and_then(|stack| stack.last().cloned())
+                });
+                match fallback {
+                    Some(ns) => Ok(ns),
+                    None => Self::try_default_ns(),
+                }
+            }
+        }
     }
 
     /// The top of this thread's scope stack; the default namespace when
     /// empty. (`MapxXXX::new()` ≡ `new_in(&Namespace::current())`.)
+    ///
+    /// # Panics
+    ///
+    /// Panics if the default namespace cannot open its configured dataset.
     pub fn current() -> Namespace {
-        NS_STACK
-            .with(|s| s.borrow().last().cloned())
-            .unwrap_or_else(Self::default_ns)
+        Self::try_current().expect("vsdb: open default namespace")
     }
 
     /// The ID used to open or administer this namespace.
@@ -2316,5 +2430,54 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr),
             );
         }
+    }
+
+    #[test]
+    fn current_opens_the_default_namespace_once_on_failure() {
+        const CHILD_ROLE: &str = "VSDB_NS_CURRENT_ONCE_CHILD";
+        if env::var_os(CHILD_ROLE).is_some() {
+            let base = PathBuf::from(env::var_os("VSDB_NS_CURRENT_ONCE_BASE").unwrap());
+            fs::create_dir_all(base.join("__SYSTEM__")).unwrap();
+            let lock = fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(base.join("__SYSTEM__/LOCK"))
+                .unwrap();
+            lock.try_lock().unwrap();
+            let result = catch_unwind(std::panic::AssertUnwindSafe(Namespace::current));
+            assert!(result.is_err());
+            assert_eq!(
+                DEFAULT_NS_OPEN_ATTEMPTS.load(Ordering::Relaxed),
+                1,
+                "default namespace open was retried after a failure"
+            );
+            drop(lock);
+            return;
+        }
+
+        let scratch = env::temp_dir()
+            .join(format!("vsdb-ns-current-once-{}", rand::random::<u128>()));
+        let base = scratch.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "common::namespace::tests::current_opens_the_default_namespace_once_on_failure",
+                "--nocapture",
+            ])
+            .env(CHILD_ROLE, "1")
+            .env("VSDB_BASE_DIR", &base)
+            .env("VSDB_NS_CURRENT_ONCE_BASE", &base)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child stdout:\n{}\nchild stderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        fs::remove_dir_all(scratch).unwrap();
     }
 }

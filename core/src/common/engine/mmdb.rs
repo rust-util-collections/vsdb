@@ -856,18 +856,36 @@ fn alloc_prefix_candidate() -> Result<Pre> {
             let next = next_cell.get();
             let ceil = ceil_cell.get();
             if next > 0 && next < ceil {
-                next_cell.set(next + 1);
                 // Keep the shared cursor in lock-step with `next_cell`
                 // so `reserve_recovered_prefix` immediately sees this
                 // value as already-issued from this point on. `SeqCst`
                 // pairs with the `SeqCst` flag load in `alloc_prefix`
                 // and the flag store + cursor loads in
                 // `reserve_recovered_prefix` (see `alloc_prefix`).
-                LOCAL_CURSOR.with(|cursor| cursor.store(next + 1, Ordering::SeqCst));
-                return Ok(next);
+                //
+                // A thread-local finalizer can run after `LOCAL_CURSOR`'s
+                // own TLS destructor. Never issue from a window whose
+                // cursor can no longer be published; fall through to the
+                // shared allocator instead.
+                let issued = LOCAL_CURSOR.try_with(|cursor| {
+                    next_cell.set(next + 1);
+                    cursor.store(next + 1, Ordering::SeqCst);
+                });
+                if issued.is_ok() {
+                    return Ok(next);
+                }
             }
 
             ensure_alloc_init()?;
+
+            // A missing cursor means TLS teardown: claim a single prefix
+            // from the shared counter without publishing a per-thread
+            // window. Otherwise claim a fresh batch below and register its
+            // live cursor.
+            let cursor = match LOCAL_CURSOR.try_with(Arc::clone) {
+                Ok(cursor) => cursor,
+                Err(_) => return alloc_prefix_candidate_direct(),
+            };
 
             // Ensure this thread's cleanup guard is registered
             // before taking a batch, so the corresponding
@@ -875,7 +893,9 @@ fn alloc_prefix_candidate() -> Result<Pre> {
             // to be removed when the thread exits (bounding the
             // registry to currently-live threads instead of every
             // thread that ever allocated a prefix).
-            PENDING_WINDOW_GUARD.with(|_| {});
+            if PENDING_WINDOW_GUARD.try_with(|_| {}).is_err() {
+                return alloc_prefix_candidate_direct();
+            }
 
             // Serialize refills so a failed durable reservation leaves the
             // batch available to retry, even at the end of the ID space.
@@ -887,32 +907,12 @@ fn alloc_prefix_candidate() -> Result<Pre> {
                 });
             }
             let batch_end = batch_start.saturating_add(PREFIX_ALLOC_BATCH);
-            if batch_end > GLOBAL_CEILING.load(Ordering::Acquire) {
-                let _g = SYS_META_LOCK.lock();
-                let file = ceiling_file_path();
-                let current = read_ceiling_file(&file)?.unwrap_or(0);
-                let reserve = if batch_start == GLOBAL_FLOOR.load(Ordering::Relaxed) {
-                    batch_end
-                } else {
-                    batch_end.saturating_add(PREFIX_ALLOC_BATCH)
-                };
-                let new_ceil = reserve.max(current);
-                if current < new_ceil {
-                    atomic_write_file(&file, &new_ceil.to_le_bytes())?;
-                } else {
-                    // A failed directory sync leaves the previous attempt's
-                    // rename visible. Fence it before issuing any prefix.
-                    fs::File::open(file.parent().expect("ceiling has a parent"))?
-                        .sync_all()?;
-                }
-                GLOBAL_CEILING.store(new_ceil, Ordering::Release);
-            }
+            reserve_batch_ceiling(batch_start, batch_end)?;
             // Publish the counter and live cursor together so a concurrent
             // handle restore cannot miss this thread's reservable range.
             {
                 let mut reg = PENDING_WINDOWS.write();
                 GLOBAL_COUNTER.store(batch_end, Ordering::Release);
-                let cursor = LOCAL_CURSOR.with(Arc::clone);
                 cursor.store(batch_start + 1, Ordering::Release);
                 reg.insert(thread::current().id(), (cursor, batch_end));
             }
@@ -921,6 +921,60 @@ fn alloc_prefix_candidate() -> Result<Pre> {
             Ok(batch_start)
         })
     })
+}
+
+/// Claims one prefix from the shared counter without publishing a
+/// per-thread window.
+///
+/// Used when this thread's cursor or cleanup guard has already been destroyed
+/// by TLS teardown. Only the returned value is consumed, so consecutive
+/// teardown allocations still walk every shard instead of repeating one
+/// residue modulo the shard count. The durable ceiling is extended before
+/// the window lock is taken, so no disk sync runs while
+/// `reserve_recovered_prefix` waits for `PENDING_WINDOWS`.
+fn alloc_prefix_candidate_direct() -> Result<Pre> {
+    ensure_alloc_init()?;
+    let _refill = PREFIX_ALLOC_LOCK.lock();
+    let prefix = GLOBAL_COUNTER.load(Ordering::Acquire);
+    if prefix == Pre::MAX {
+        return Err(VsdbError::Other {
+            detail: "prefix allocator exhausted".into(),
+        });
+    }
+    // `Pre::MAX` is the exclusive sentinel; `prefix + 1` never overflows
+    // here, and a near-`MAX` ceiling simply saturates at the last usable
+    // prefix instead of skipping the remaining ID space.
+    reserve_batch_ceiling(prefix, prefix + 1)?;
+    // Freeze the counter against `reserve_recovered_prefix` until this
+    // single claim is published. No live window is registered, so the
+    // counter advances by exactly one.
+    let _windows = PENDING_WINDOWS.write();
+    GLOBAL_COUNTER.store(prefix + 1, Ordering::Release);
+    Ok(prefix)
+}
+
+/// Extends the durable prefix ceiling before a batch is issued.
+fn reserve_batch_ceiling(batch_start: Pre, batch_end: Pre) -> Result<()> {
+    if batch_end > GLOBAL_CEILING.load(Ordering::Acquire) {
+        let _g = SYS_META_LOCK.lock();
+        let file = ceiling_file_path();
+        let current = read_ceiling_file(&file)?.unwrap_or(0);
+        let reserve = if batch_start == GLOBAL_FLOOR.load(Ordering::Relaxed) {
+            batch_end
+        } else {
+            batch_end.saturating_add(PREFIX_ALLOC_BATCH)
+        };
+        let new_ceil = reserve.max(current);
+        if current < new_ceil {
+            atomic_write_file(&file, &new_ceil.to_le_bytes())?;
+        } else {
+            // A failed directory sync leaves the previous attempt's
+            // rename visible. Fence it before issuing any prefix.
+            fs::File::open(file.parent().expect("ceiling has a parent"))?.sync_all()?;
+        }
+        GLOBAL_CEILING.store(new_ceil, Ordering::Release);
+    }
+    Ok(())
 }
 
 /// Validates a prefix recovered through a *safe* restore path
@@ -1631,8 +1685,11 @@ mod v5_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MapxRaw;
     use std::{
+        env,
         panic::{AssertUnwindSafe, catch_unwind},
+        process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -2095,6 +2152,321 @@ mod tests {
         // allocating (registering/reclaiming their own windows) in
         // parallel, so total-length comparisons would be racy.
         assert!(!PENDING_WINDOWS.read().contains_key(&spawned_id));
+    }
+
+    #[test]
+    fn prefix_allocation_survives_thread_local_finalizer_teardown() {
+        const CHILD_ROLE: &str = "VSDB_TLS_PREFIX_CHILD";
+
+        if env::var_os(CHILD_ROLE).is_some() {
+            use std::{
+                cell::RefCell,
+                sync::atomic::{AtomicU64, Ordering},
+            };
+
+            struct Finalizer {
+                map: Option<MapxRaw>,
+                first: Arc<AtomicU64>,
+            }
+            impl Drop for Finalizer {
+                fn drop(&mut self) {
+                    let first = self.first.load(Ordering::SeqCst);
+                    let held = self.map.take().expect("finalizer holds a map");
+                    let id = held
+                        .try_instance_id()
+                        .expect("held map prefix allocation during teardown");
+                    assert!(
+                        id.map_id > first,
+                        "prefix regressed during TLS teardown: {first} -> {}",
+                        id.map_id
+                    );
+
+                    let ambient = MapxRaw::new();
+                    let ambient_id = ambient
+                        .try_instance_id()
+                        .expect("ambient map prefix allocation during teardown");
+                    assert!(
+                        ambient_id.map_id > id.map_id,
+                        "ambient prefix did not advance past the held map"
+                    );
+                }
+            }
+            thread_local! {
+                static FINALIZER: RefCell<Option<Finalizer>> =
+                    const { RefCell::new(None) };
+            }
+
+            let ns = crate::Namespace::default_ns();
+            let first = Arc::new(AtomicU64::new(0));
+            let finalizer_first = Arc::clone(&first);
+            let worker_first = Arc::clone(&first);
+            let worker_ns = ns.clone();
+            thread::spawn(move || {
+                // Register the finalizer before the ambient stack and the
+                // allocator's cursor, so LIFO teardown destroys both first.
+                FINALIZER.with(|slot| {
+                    slot.replace(Some(Finalizer {
+                        map: Some(MapxRaw::new_in(&worker_ns)),
+                        first: finalizer_first,
+                    }));
+                });
+                let _ambient = crate::Namespace::current();
+                let map = MapxRaw::new_in(&worker_ns);
+                let id = map.try_instance_id().expect("worker prefix allocation");
+                assert!(id.map_id >= PREFIX_ALLOC_START);
+                worker_first.store(id.map_id, Ordering::SeqCst);
+            })
+            .join()
+            .expect("worker thread aborted during TLS teardown");
+            return;
+        }
+
+        let scratch =
+            env::temp_dir().join(format!("vsdb-tls-prefix-{}", rand::random::<u128>()));
+        let base = scratch.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "common::engine::mmdb::tests::prefix_allocation_survives_thread_local_finalizer_teardown",
+                "--nocapture",
+            ])
+            .env(CHILD_ROLE, "1")
+            .env("VSDB_BASE_DIR", &base)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child stdout:\n{}\nchild stderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// A TLS-teardown allocation must not consume an 8,192-ID batch: near
+    /// the end of the ID space that would repeat one shard residue until the
+    /// allocator is exhausted, starving a co-located clone on another shard.
+    #[test]
+    fn direct_prefix_allocation_reaches_every_shard_near_the_ceiling() {
+        const CHILD_ROLE: &str = "VSDB_ALLOC_DIRECT_CHILD";
+        const TEST: &str = "common::engine::mmdb::tests::direct_prefix_allocation_reaches_every_shard_near_the_ceiling";
+
+        if let Some(role) = env::var_os(CHILD_ROLE) {
+            if role == "setup" {
+                let _ = crate::Namespace::default_ns();
+                crate::vsdb_flush();
+                return;
+            }
+
+            use std::{
+                cell::RefCell,
+                sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
+            };
+
+            struct Finalizer {
+                anchor: Option<MapxRaw>,
+                source: Option<MapxRaw>,
+                clone: Arc<AtomicU64>,
+            }
+            impl Drop for Finalizer {
+                fn drop(&mut self) {
+                    let anchor = self.anchor.take().expect("finalizer holds an anchor");
+                    let source = self.source.take().expect("finalizer holds a source");
+                    let cloned = source
+                        .clone_colocated(&anchor)
+                        .expect("co-located clone during TLS teardown");
+                    self.clone
+                        .store(cloned.instance_id().map_id, AtomicOrdering::SeqCst);
+                }
+            }
+            thread_local! {
+                static FINALIZER: RefCell<Option<Finalizer>> =
+                    const { RefCell::new(None) };
+            }
+
+            let clone = Arc::new(AtomicU64::new(0));
+            let clone_out = Arc::clone(&clone);
+            let handle = thread::spawn(move || {
+                // Register the finalizer first so both the allocator's
+                // cursor and its cleanup guard are destroyed before it runs.
+                FINALIZER.with(|slot| {
+                    slot.replace(Some(Finalizer {
+                        anchor: None,
+                        source: None,
+                        clone: clone_out,
+                    }));
+                });
+                let ns = crate::Namespace::default_ns();
+                let mut anchor = None;
+                for _ in 0..NUM_SHARDS {
+                    let map = MapxRaw::new();
+                    if map.instance_id().map_id % NUM_SHARDS as u64 == 1 {
+                        anchor = Some(map);
+                        break;
+                    }
+                }
+                let anchor = anchor.expect("shard-1 anchor");
+                let anchor_id = anchor.instance_id().map_id;
+                let source = MapxRaw::new_in(&ns);
+                FINALIZER.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let finalizer = slot.as_mut().expect("registered finalizer");
+                    finalizer.anchor = Some(anchor);
+                    finalizer.source = Some(source);
+                });
+                anchor_id
+            });
+            let anchor_id = handle.join().expect("worker with TLS finalizer");
+            let clone_id = clone.load(AtomicOrdering::SeqCst);
+            assert_ne!(clone_id, 0, "finalizer did not produce a clone");
+            assert_eq!(
+                clone_id % NUM_SHARDS as u64,
+                anchor_id % NUM_SHARDS as u64,
+                "clone is not co-located with its anchor"
+            );
+            return;
+        }
+
+        let scratch = env::temp_dir()
+            .join(format!("vsdb-alloc-direct-{}", rand::random::<u128>()));
+        let base = scratch.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let setup = Command::new(env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_ROLE, "setup")
+            .env("VSDB_BASE_DIR", &base)
+            .output()
+            .unwrap();
+        assert!(
+            setup.status.success(),
+            "setup stdout:\n{}\nsetup stderr:\n{}",
+            String::from_utf8_lossy(&setup.stdout),
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        fs::write(
+            base.join(PREFIX_CEILING_REL_PATH),
+            (u64::MAX - 48_000).to_le_bytes(),
+        )
+        .unwrap();
+        let run = Command::new(env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_ROLE, "run")
+            .env("VSDB_BASE_DIR", &base)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "run stdout:\n{}\nrun stderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// A TLS-teardown allocation advances the shared counter by one, so a
+    /// reservation recorded for the next ID is matched and consumed instead
+    /// of being skipped by a whole batch and retained forever.
+    #[test]
+    fn direct_prefix_allocation_consumes_recovered_reservations() {
+        const CHILD_ROLE: &str = "VSDB_ALLOC_RESERVATION_CHILD";
+        const TEST: &str = "common::engine::mmdb::tests::direct_prefix_allocation_consumes_recovered_reservations";
+
+        if env::var_os(CHILD_ROLE).is_some() {
+            use std::{
+                cell::RefCell,
+                sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+            };
+
+            struct Finalizer {
+                ns: Option<crate::Namespace>,
+                reserved: u64,
+                cleared: Arc<AtomicBool>,
+            }
+            impl Drop for Finalizer {
+                fn drop(&mut self) {
+                    let ns = self.ns.take().expect("finalizer holds a namespace");
+                    let first = MapxRaw::new_in(&ns);
+                    let first_id = first
+                        .try_instance_id()
+                        .expect("first teardown allocation")
+                        .map_id;
+                    let second = MapxRaw::new_in(&ns);
+                    let second_id = second
+                        .try_instance_id()
+                        .expect("second teardown allocation")
+                        .map_id;
+                    assert!(first_id < second_id);
+                    assert!(
+                        !RECOVERED_PREFIXES.lock().contains(&self.reserved),
+                        "reservation {} leaked past TLS teardown",
+                        self.reserved
+                    );
+                    assert!(
+                        !RECOVERED_NONEMPTY.load(AtomicOrdering::SeqCst),
+                        "reservation flag stayed set after consumption"
+                    );
+                    self.cleared.store(true, AtomicOrdering::SeqCst);
+                }
+            }
+            thread_local! {
+                static FINALIZER: RefCell<Option<Finalizer>> =
+                    const { RefCell::new(None) };
+            }
+
+            let cleared = Arc::new(AtomicBool::new(false));
+            let cleared_out = Arc::clone(&cleared);
+            let handle = thread::spawn(move || {
+                FINALIZER.with(|slot| {
+                    slot.replace(Some(Finalizer {
+                        ns: None,
+                        reserved: 0,
+                        cleared: cleared_out,
+                    }));
+                });
+                let ns = crate::Namespace::default_ns();
+                let db = ns.engine();
+                let first = MapxRaw::new_in(&ns);
+                first.try_instance_id().expect("worker prefix allocation");
+                let counter = GLOBAL_COUNTER.load(Ordering::Acquire);
+                // Give the next unissued ID durable headroom, exactly as the
+                // direct path's own ceiling extension would.
+                reserve_batch_ceiling(counter, counter + 1).unwrap();
+                let reserved = counter + 1;
+                assert!(
+                    db.reserve_recovered_prefix(reserved.to_le_bytes()).unwrap(),
+                    "an unissued in-range prefix must be reserved"
+                );
+                assert!(RECOVERED_NONEMPTY.load(Ordering::SeqCst));
+                FINALIZER.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let finalizer = slot.as_mut().expect("registered finalizer");
+                    finalizer.ns = Some(ns);
+                    finalizer.reserved = reserved;
+                });
+            });
+            handle.join().expect("worker with TLS finalizer");
+            assert!(cleared.load(AtomicOrdering::SeqCst));
+            return;
+        }
+
+        let scratch = env::temp_dir()
+            .join(format!("vsdb-alloc-reserve-{}", rand::random::<u128>()));
+        let base = scratch.join("base");
+        fs::create_dir_all(&base).unwrap();
+        let run = Command::new(env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_ROLE, "1")
+            .env("VSDB_BASE_DIR", &base)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "run stdout:\n{}\nrun stderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        fs::remove_dir_all(scratch).unwrap();
     }
 
     // ---- Prefix allocator (INV-E1: prefix uniqueness) ----
