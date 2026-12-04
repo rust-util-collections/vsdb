@@ -6,6 +6,44 @@ Compiler requirements below are historical release notes. Current development
 uses the host's installed Rust toolchain, without a declared compatible version
 range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain).
 
+## [v19.0.7]
+
+Existing v19 stores open in place.
+
+### Fixed
+
+- `vsdb_core` cleans up atomic-write staging files on writer panic via an RAII
+  drop guard, keeps prefix allocation and `Namespace::scope` safe during
+  thread-local finalizer teardown without panicking on destroyed TLS,
+  propagates relative `VSDB_BASE_DIR` resolution errors in fallible paths
+  instead of panicking on invalid working directories, and reads OS randomness
+  (`SysRng`) with error propagation instead of TLS PRNG state.
+- `DagMap` reads an entire parent lineage from one committed engine snapshot
+  instead of separate per-node reads.
+- `VecDex` reads point lookups (`get`) from one committed engine snapshot,
+  serializes custom metric parameters once during creation inside the requested
+  namespace and preserves the immutable 9-byte schema binding across
+  `save_meta`, postcard serialization, `Clone`, and `clone_in`, and decodes
+  persisted metric parameters inside the owning namespace on restore.
+- Composite constructors (`Orphan`, `PersistentBTree`, `VerMap`, `DagMap`,
+  `SlotDex`, and `VecDex`) construct directly in the target namespace with
+  fallible preflight before opening the default namespace or mutating storage,
+  including during TLS teardown and read-only enforcement.
+- Hardened the `Makefile` scratch-isolation guard (`check-make-isolation`) to
+  verify dry-run exit status, prevent a failing first target from being masked
+  in a subshell, reject quoted or expanded `$HOME/.vsdb` paths, require
+  `.XXXXXX` `mktemp` templates, and require exported `VSDB_BASE_DIR` inside the
+  scratch root; updated `docs/evaluations/v18-vecdex-v5/build.py` to resolve
+  caller-relative `CARGO_TARGET_DIR` and scope `--pin-diagnostics` patching to
+  `MmdbReadView::try_get_with`.
+
+### Changed
+
+- Clarified in `DagMap` rustdoc and guides that cloning a connected graph
+  excludes every concurrent writer through aliases, including ordinary value
+  writes, and aligned contributor workflow guides, evaluation READMEs, skill
+  metadata, and `docs/audit.md` with current repository rules.
+
 ## [v19.0.6]
 
 Existing v19 stores open in place.
