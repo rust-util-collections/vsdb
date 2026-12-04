@@ -38,9 +38,10 @@ A successful prune fences the shard's WAL.
 
 Save or serialize the head before pruning if the application needs to retry.
 After an interruption, restore that head and call `prune()` again to finish
-cleanup. Serialize structural writers through aliases of the graph for the
-duration of a copy: the clone's discovery walk and per-node row capture happen
-at different times. To make an independent copy of the connected graph, use
-`clone()`, or use `clone_in(&namespace)` for another namespace. The copy
-preserves each parent's child tokens.
+cleanup. Exclude every concurrent writer through aliases of the graph for the
+duration of a copy, including ordinary value writes: the clone's discovery
+walk and per-node row capture happen at different times. To make an
+independent copy of the connected graph, use `clone()`, or use
+`clone_in(&namespace)` for another namespace. The copy preserves each
+parent's child tokens.
 [Co-located writes](../../docs/storage.md#batch-visibility-and-durability)

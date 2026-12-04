@@ -116,7 +116,7 @@ where
 
     /// Deep-copies the connected graph into the target namespace.
     ///
-    /// Serialize structural writers through aliases of the graph for the
+    /// Exclude every concurrent writer through aliases of the graph for the
     /// duration of the copy (see [`DagMapRaw::clone_in`]).
     pub fn clone_in(&self, ns: &crate::Namespace) -> Result<Self> {
         Ok(Self {

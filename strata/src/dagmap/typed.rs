@@ -110,7 +110,7 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
     }
     /// Copies the connected graph to fresh storage in another namespace.
     ///
-    /// Serialize structural writers through aliases of the graph for the
+    /// Exclude every concurrent writer through aliases of the graph for the
     /// duration of the copy (see [`DagMapRaw::clone_in`]).
     pub fn clone_in(&self, ns: &Namespace) -> Result<Self> {
         self.inner.clone_in(ns).map(Self::wrap)

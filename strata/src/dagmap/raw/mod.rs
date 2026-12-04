@@ -1143,10 +1143,10 @@ impl DagMapRaw {
     /// Copies all reachable nodes and links, including pending recovery links,
     /// to fresh prefixes on a single shard in the destination namespace.
     ///
-    /// Serialize structural writers through aliases of the graph for the
-    /// duration of the copy: the discovery walk and the per-node row capture
-    /// happen at different times, so a concurrent mutation can make the copy
-    /// omit a link or mix source states.
+    /// Exclude every concurrent writer through aliases of the graph for the
+    /// duration of the copy, including ordinary value writes: the discovery
+    /// walk and the per-node row capture happen at different times, so a
+    /// concurrent write can make the copy omit a link or mix source states.
     pub fn clone_in(&self, ns: &Namespace) -> Result<Self> {
         ensure_writable(ns, "DAG clone")?;
         let mut pending = vec![self.open(self.id())?];
