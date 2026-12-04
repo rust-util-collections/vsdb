@@ -90,6 +90,23 @@ impl MapxReadView<'_> {
         self.inner.try_get_with(key.as_ref(), decode)
     }
 
+    /// Reads a key from another map on this shard at the captured state.
+    ///
+    /// Returns `Ok(None)` for an absent row, for a map id that routes to a
+    /// different engine shard, and for a map id the prefix allocator has not
+    /// issued. Composite structures that guarantee co-location use this to
+    /// read all their components from one committed snapshot.
+    #[doc(hidden)]
+    pub fn try_get_with_in<T>(
+        &self,
+        map_id: u64,
+        key: impl AsRef<[u8]>,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.inner
+            .try_get_with_at(map_id.to_le_bytes(), key.as_ref(), decode)
+    }
+
     /// Resolve up to [`crate::MAX_GROUPED_READ_KEYS`] slots at this snapshot.
     /// The visitor runs in input order, including duplicates and misses. All
     /// storage reads succeed before the first callback. A visitor error stops

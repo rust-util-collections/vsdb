@@ -122,6 +122,29 @@ fn try_value(bytes: &[u8]) -> Result<Option<&[u8]>> {
     }
 }
 
+/// Decodes a node header, rejecting headers of other collections and DAGs.
+fn decode_meta(expected_dag: u64, raw: &[u8]) -> Result<Option<NodeMeta>> {
+    // Other collections can also store a header at key zero.
+    let (magic, raw) = postcard::take_from_bytes::<[u8; 8]>(raw)?;
+    if magic != MAGIC {
+        return Ok(None);
+    }
+    let (dag_id, raw) = postcard::take_from_bytes::<u64>(raw)?;
+    if dag_id != expected_dag {
+        return Ok(None);
+    }
+    let ((next_edge_id, state), rest) = postcard::take_from_bytes(raw)?;
+    if !rest.is_empty() {
+        return Err(corrupt("trailing DAG metadata"));
+    }
+    Ok(Some(NodeMeta {
+        magic,
+        dag_id,
+        next_edge_id,
+        state,
+    }))
+}
+
 // External edge tokens are 128-bit little-endian integers.
 fn token(edge: u64) -> Vec<u8> {
     u128::from(edge).to_le_bytes().to_vec()
@@ -179,30 +202,9 @@ impl DagMapRaw {
     fn read_meta(&self) -> Result<Option<NodeMeta>> {
         #[cfg(test)]
         test::before_meta_read(self.id())?;
-        Ok(self
-            .store
-            .try_get_with(META, |raw| {
-                // Other collections can also store a header at key zero.
-                let (magic, raw) = postcard::take_from_bytes::<[u8; 8]>(raw)?;
-                if magic != MAGIC {
-                    return Ok(None);
-                }
-                let (dag_id, raw) = postcard::take_from_bytes::<u64>(raw)?;
-                if dag_id != self.dag_id {
-                    return Ok(None);
-                }
-                let ((next_edge_id, state), rest) = postcard::take_from_bytes(raw)?;
-                if !rest.is_empty() {
-                    return Err(corrupt("trailing DAG metadata"));
-                }
-                Ok(Some(NodeMeta {
-                    magic,
-                    dag_id,
-                    next_edge_id,
-                    state,
-                }))
-            })?
-            .flatten())
+        self.store
+            .try_get_with(META, |raw| decode_meta(self.dag_id, raw))
+            .map(Option::flatten)
     }
     fn set_meta(&mut self, meta: NodeMeta) -> Result<()> {
         let mut batch = self.store.batch();
@@ -413,30 +415,57 @@ impl DagMapRaw {
     }
     /// Reads the closest override in the parent chain.
     ///
+    /// The local row and every co-located ancestor row are read from one
+    /// committed engine snapshot, so a concurrent commit cannot make the
+    /// lookup observe a child state before the write and a parent state
+    /// after it.
+    ///
     /// # Panics
     ///
     /// Panics on a storage read failure or metadata that does not decode.
     /// A parent that fails authentication ends the lookup instead.
     pub fn get(&self, key: impl AsRef<[u8]>) -> Option<RawBytes> {
         let key = data_key(key.as_ref());
-        if let Some(v) = self.store.get(&key) {
+        let view = self.store.read_view();
+        if let Some(v) = view.get(&key) {
             return value(&v).map(<[u8]>::to_vec);
         }
+        #[cfg(test)]
+        test::after_child_lookup();
         let mut seen = HashSet::new();
         let mut id = self.id();
-        let mut state = self.read_meta().expect("DAG metadata read failed")?.state;
+        #[cfg(test)]
+        test::before_meta_read(id).expect("DAG metadata read failed");
+        let meta = view
+            .try_get_with(META, |raw| decode_meta(self.dag_id, raw))
+            .expect("DAG metadata read failed")??;
+        let mut state = meta.state;
         while let State::Child(owner) = state {
             if !seen.insert(id) {
                 return None;
             }
-            let (p, meta) = self.lookup(owner.map).expect("DAG metadata read failed")?;
-            if p.edge_target(owner.edge) != Some(id) {
+            #[cfg(test)]
+            test::before_meta_read(owner.map).expect("DAG metadata read failed");
+            let meta = view
+                .try_get_with_in(owner.map, META, |raw| decode_meta(self.dag_id, raw))
+                .expect("DAG metadata read failed")??;
+            let target = view
+                .try_get_with_in(owner.map, edge_key(owner.edge), |raw| {
+                    raw.try_into()
+                        .map(u64::from_le_bytes)
+                        .map_err(|_| corrupt("invalid DAG child id"))
+                })
+                .expect("DAG metadata read failed")?;
+            if target != id {
                 return None;
             }
-            if let Some(v) = p.store.get(&key) {
+            if let Some(v) = view
+                .try_get_with_in(owner.map, &key, |raw| Ok(raw.to_vec()))
+                .expect("DAG data row read failed")
+            {
                 return value(&v).map(<[u8]>::to_vec);
             }
-            id = p.id();
+            id = owner.map;
             state = meta.state;
         }
         None

@@ -589,11 +589,13 @@ impl MmDB {
     }
 
     pub(crate) fn read_view(&self, prefix: PreBytes) -> MmdbReadView<'_> {
-        let db = self.shard(&prefix);
+        let shard = self.shard_of(&prefix);
         MmdbReadView {
-            db,
+            db: &self.dbs[shard],
+            shard,
+            shards: self.dbs.len(),
             prefix,
-            snapshot: db.snapshot(),
+            snapshot: self.dbs[shard].snapshot(),
         }
     }
 
@@ -616,6 +618,8 @@ impl MmDB {
 
 pub(crate) struct MmdbReadView<'a> {
     db: &'a DB,
+    shard: usize,
+    shards: usize,
     prefix: PreBytes,
     snapshot: Snapshot<'a>,
 }
@@ -624,6 +628,34 @@ impl MmdbReadView<'_> {
     pub(crate) fn get(&self, key: &[u8]) -> Option<RawValue> {
         with_full_key(&self.prefix, key, |k| self.snapshot.get(k))
             .expect("vsdb: mmdb snapshot get failed")
+    }
+
+    /// Reads a key from another map prefix at this view's captured state.
+    ///
+    /// Returns `None` when `prefix` routes to a different shard (the
+    /// snapshot belongs to one shard and cannot answer for another) or when
+    /// the allocator rejects it as outside the issued range. Rejection is
+    /// decided before the snapshot read, so an untrusted ancestor id can
+    /// never observe rows outside the allocator-issued prefix space.
+    pub(crate) fn try_get_with_at<T>(
+        &self,
+        prefix: PreBytes,
+        key: &[u8],
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let shard = (Pre::from_le_bytes(prefix) % self.shards as Pre) as usize;
+        if shard != self.shard {
+            return Ok(None);
+        }
+        if !reserve_recovered_prefix(prefix)? {
+            return Ok(None);
+        }
+        let pin = with_full_key(&prefix, key, |k| self.snapshot.get_pinned(k))
+            .map_err(from_mmdb_err)?;
+        match pin {
+            Some(raw) => decode(&raw).map(Some),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn try_get_with<T>(

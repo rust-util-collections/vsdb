@@ -19,7 +19,8 @@
   parent and edge before clearing storage reached through a registry entry.
   A stale index entry may be removed locally. Parentless roots and nodes
   owned by another parent keep their data.
-- Authenticate fallback reads and guard parent chains against cycles.
+- Authenticate fallback reads, read an entire lineage from one committed
+  snapshot, and guard parent chains against cycles.
   Check the magic and DAG id before decoding the rest of a node. A foreign
   identity, a missing record, a rejected prefix or another shard ends the
   lookup. An incomplete identity or a malformed body belonging to this DAG,

@@ -1,7 +1,8 @@
 # DagMap parent overlays
 
 Each `DagMap<K, V>` node has at most one parent. Reads walk from the node
-to its ancestors and return the first local override. Removing a key in a
+to its ancestors and return the first local override, reading the whole
+lineage from one committed engine snapshot. Removing a key in a
 child masks the inherited value. A parent keeps its own value until a prune
 folds changes back into it. `DagMapRawKey<V>` uses byte keys, and `DagMapRaw`
 uses bytes for both keys and values. Empty byte strings and unit values

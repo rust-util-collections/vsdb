@@ -2,7 +2,7 @@ use super::*;
 use crate::{Namespace, NamespaceOpts, VsdbOptions, vsdb_configure};
 use std::{
     env, fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{self, Command},
 };
 
@@ -1260,6 +1260,8 @@ fn fallible_dagmap_operations_propagate_corrupt_rows_and_storage_errors() {
 
 thread_local! {
     static FAIL_META_READ: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static AFTER_CHILD_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn before_meta_read(id: u64) -> Result<()> {
@@ -1267,6 +1269,143 @@ pub(super) fn before_meta_read(id: u64) -> Result<()> {
         return Err(std::io::Error::other("injected DAG metadata read failure").into());
     }
     Ok(())
+}
+
+/// Pauses a read between its local child lookup and the next lineage read.
+pub(super) fn after_child_lookup() {
+    if let Some(hook) = AFTER_CHILD_LOOKUP.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[test]
+fn get_reads_the_lineage_from_one_snapshot() {
+    use std::sync::mpsc;
+
+    let mut root = DagMapRaw::new(None);
+    root.insert(b"k", b"old");
+    let mut child = DagMapRaw::new(Some(&mut root));
+    let reader = DagMapRaw::from_meta(child.save_meta().unwrap()).unwrap();
+    assert_eq!(reader.get(b"k").as_deref(), Some(b"old".as_slice()));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        AFTER_CHILD_LOOKUP.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+            }));
+        });
+        let result = reader.get(b"k");
+        AFTER_CHILD_LOOKUP.with(|slot| slot.borrow_mut().take());
+        result
+    });
+
+    entered_rx.recv().unwrap();
+    // The child gains a local override while the inherited parent row is
+    // tombstoned. The key is visible in every committed state, so a lookup
+    // pinned before either commit must still return the inherited value.
+    child.insert(b"k", b"new");
+    root.remove(b"k");
+    resume_tx.send(()).unwrap();
+
+    assert_eq!(handle.join().unwrap().as_deref(), Some(b"old".as_slice()));
+    assert_eq!(child.get(b"k").as_deref(), Some(b"new".as_slice()));
+    assert_eq!(root.get(b"k"), None);
+}
+
+#[test]
+fn get_ends_at_an_ancestor_prefix_outside_the_issued_range() {
+    const ROLE: &str = "VSDB_DAG_REJECTED_ANCESTOR_ROLE";
+    const DIR: &str = "VSDB_DAG_REJECTED_ANCESTOR_DIR";
+    if let Some(role) = env::var_os(ROLE) {
+        let dir = PathBuf::from(env::var_os(DIR).unwrap());
+        vsdb_configure(VsdbOptions::new(&dir)).unwrap();
+        if role == "seed" {
+            let mut child = DagMapRaw::new(None);
+            let child_id = child.id();
+            // Place the root later in the same shard so the child's
+            // ancestor read crosses prefixes on one snapshot.
+            let mut root = loop {
+                let candidate = DagMapRaw::new(None);
+                if candidate.id() % 16 == child_id % 16 {
+                    break candidate;
+                }
+            };
+            root.insert(b"k", b"v");
+            let mut meta = root.meta().unwrap();
+            let edge = meta.next_edge_id;
+            meta.next_edge_id += 1;
+            root.set_meta(meta).unwrap();
+            root.store.insert(edge_key(edge), child_id.to_le_bytes());
+            child.dag_id = root.dag_id;
+            child
+                .set_meta(NodeMeta::new(
+                    root.dag_id,
+                    State::Child(Parent {
+                        map: root.id(),
+                        edge,
+                    }),
+                ))
+                .unwrap();
+            child.save_meta().unwrap();
+            root.save_meta().unwrap();
+            fs::write(
+                dir.join("ids"),
+                postcard::to_allocvec(&(child_id, root.id())).unwrap(),
+            )
+            .unwrap();
+            child.namespace().try_sync_wal().unwrap();
+            process::exit(0);
+        }
+        let (child_id, root_id): (u64, u64) =
+            postcard::from_bytes(&fs::read(dir.join("ids")).unwrap()).unwrap();
+        assert!(DagMapRaw::from_meta(root_id).is_err());
+        let child = DagMapRaw::from_meta(child_id).unwrap();
+        assert_eq!(child.get(b"k"), None);
+        return;
+    }
+
+    let dir = env::temp_dir().join(format!(
+        "vsdb-dag-rejected-ancestor-{}",
+        rand::random::<u128>()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let run = |role: &str| {
+        Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dagmap::raw::test::get_ends_at_an_ancestor_prefix_outside_the_issued_range",
+                "--nocapture",
+            ])
+            .env(ROLE, role)
+            .env(DIR, &dir)
+            .output()
+            .unwrap()
+    };
+    let seed = run("seed");
+    assert!(
+        seed.status.success(),
+        "seed stdout:\n{}\nseed stderr:\n{}",
+        String::from_utf8_lossy(&seed.stdout),
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let (_, root_id): (u64, u64) =
+        postcard::from_bytes(&fs::read(dir.join("ids")).unwrap()).unwrap();
+    fs::write(
+        dir.join("__SYSTEM__/__prefix_ceiling__"),
+        root_id.to_le_bytes(),
+    )
+    .unwrap();
+    let recovered = run("recover");
+    assert!(
+        recovered.status.success(),
+        "recover stdout:\n{}\nrecover stderr:\n{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
