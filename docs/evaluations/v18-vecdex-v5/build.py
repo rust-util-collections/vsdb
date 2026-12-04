@@ -64,13 +64,21 @@ fn profile_pins<'a>(pins: impl Iterator<Item=&'a mmdb::PinnedSlice>) {
 }
 """
     replace(core, marker, tracker + marker)
-    start = core.read_text().index(marker)
     original = core.read_text()
-    rest = original[start:]
+    impl_start = original.index(marker)
+    fn_start = original.index("    pub(crate) fn try_get_with<T>(", impl_start)
+    fn_end = original.index("\n    }", fn_start)
+    fn_body = original[fn_start:fn_end]
     needle = "        pin.as_deref().map(decode).transpose()"
-    assert rest.count(needle) == 1
-    core.write_text(original[:start] + rest.replace(needle,
-        "        if key.len() == 9 && key[0] == 0 { profile_pins(pin.iter()); }\n" + needle))
+    assert fn_body.count(needle) == 1
+    core.write_text(
+        original[:fn_start]
+        + fn_body.replace(
+            needle,
+            "        if key.len() == 9 && key[0] == 0 { profile_pins(pin.iter()); }\n" + needle,
+        )
+        + original[fn_end:]
+    )
     replace(core, "        for (slot, pin) in pins.iter().enumerate() {",
             "        profile_pins(pins.iter().flatten());\n        for (slot, pin) in pins.iter().enumerate() {")
     marker = '    pub(crate) fn shard_properties(&self, name: &str) -> Vec<Option<String>> {'
@@ -86,7 +94,13 @@ fn profile_pins<'a>(pins: impl Iterator<Item=&'a mmdb::PinnedSlice>) {
     latencies.sort_unstable();''')
 
 env = os.environ.copy()
-env.setdefault("CARGO_TARGET_DIR", str(store / "build"))
+# A caller-relative CARGO_TARGET_DIR is resolved against the caller's
+# working directory, because Cargo runs in the worktree while the binary is
+# copied back into `store` from the caller.
+target_dir = Path(env.get("CARGO_TARGET_DIR") or str(store / "build"))
+if not target_dir.is_absolute():
+    target_dir = (Path.cwd() / target_dir).resolve()
+env["CARGO_TARGET_DIR"] = str(target_dir)
 subprocess.run(["cargo", "build", "--release", "-p", "vsdb", "--example", "v18_vecdex_probe"],
                cwd=work, env=env, check=True)
-shutil.copy2(Path(env["CARGO_TARGET_DIR"]) / "release/examples/v18_vecdex_probe", store / name)
+shutil.copy2(target_dir / "release/examples/v18_vecdex_probe", store / name)
