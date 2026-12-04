@@ -5,7 +5,7 @@ use crate::common::{
     RawKey, RawRangeBounds, RawValue, atomic_write_file, configured_mem_budget_mb,
     create_dir_all_durable,
     error::{Result, VsdbError, corrupt, from_mmdb_err},
-    vsdb_freeze_base_dir, vsdb_get_base_dir, vsdb_is_read_only,
+    vsdb_freeze_base_dir, vsdb_is_read_only, vsdb_try_get_base_dir,
 };
 use mmdb::{
     BidiIterator, BlockCachePool, CompressionType, DB, DbOptions, DurabilityMode,
@@ -176,7 +176,7 @@ impl MmDB {
     pub(crate) fn new() -> Result<Self> {
         vsdb_freeze_base_dir();
         Self::open_at(
-            &vsdb_get_base_dir(),
+            &vsdb_try_get_base_dir()?,
             NUM_SHARDS,
             EngineSizing::from_process_budget(),
             0,
@@ -731,8 +731,8 @@ impl DoubleEndedIterator for MmdbIter {
 
 /// The allocator's durable backing store, always under the default base
 /// dir (namespace roots never carry allocator state).
-fn ceiling_file_path() -> PathBuf {
-    vsdb_get_base_dir().join(PREFIX_CEILING_REL_PATH)
+fn ceiling_file_path() -> Result<PathBuf> {
+    Ok(vsdb_try_get_base_dir()?.join(PREFIX_CEILING_REL_PATH))
 }
 
 /// Check shard layout and already-published shard anchors in an interrupted initialization.
@@ -839,7 +839,7 @@ fn ensure_alloc_init() -> Result<()> {
     let mut start = crate::common::universe::active()?.ceiling;
     if !vsdb_is_read_only() {
         let _g = SYS_META_LOCK.lock();
-        start = start.max(read_ceiling_file(&ceiling_file_path())?.unwrap_or(0));
+        start = start.max(read_ceiling_file(&ceiling_file_path()?)?.unwrap_or(0));
     }
     // Publish only the existing floor. The first thread reserves its window
     // through the same durable refill path as every subsequent thread.
@@ -957,7 +957,7 @@ fn alloc_prefix_candidate_direct() -> Result<Pre> {
 fn reserve_batch_ceiling(batch_start: Pre, batch_end: Pre) -> Result<()> {
     if batch_end > GLOBAL_CEILING.load(Ordering::Acquire) {
         let _g = SYS_META_LOCK.lock();
-        let file = ceiling_file_path();
+        let file = ceiling_file_path()?;
         let current = read_ceiling_file(&file)?.unwrap_or(0);
         let reserve = if batch_start == GLOBAL_FLOOR.load(Ordering::Relaxed) {
             batch_end
@@ -2662,7 +2662,7 @@ mod tests {
         let ns = crate::Namespace::default_ns();
         let db = ns.engine();
         let persisted_ceiling = || -> Pre {
-            read_ceiling_file(&ceiling_file_path())
+            read_ceiling_file(&ceiling_file_path().expect("base dir available"))
                 .expect("ceiling read failed")
                 .expect("ceiling file missing")
         };

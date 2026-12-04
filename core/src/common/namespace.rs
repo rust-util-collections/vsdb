@@ -31,7 +31,7 @@ use crate::common::{
     atomic_write_file,
     engine::{Engine, EngineSizing},
     error::{Result, VsdbError, corrupt},
-    vsdb_freeze_base_dir, vsdb_get_base_dir, vsdb_is_read_only,
+    vsdb_freeze_base_dir, vsdb_is_read_only, vsdb_try_get_base_dir,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -460,7 +460,7 @@ fn read_registry(base: &Path) -> Result<RegistryFile> {
 
 fn load_registry() -> Result<RegistryFile> {
     super::universe::active()?;
-    let base = vsdb_get_base_dir();
+    let base = vsdb_try_get_base_dir()?;
     if !vsdb_is_read_only() && REGISTRY_DIR_UNSYNCED.load(Ordering::Acquire) {
         fs::File::open(base.join("__SYSTEM__"))?.sync_all()?;
         REGISTRY_DIR_UNSYNCED.store(false, Ordering::Release);
@@ -585,7 +585,7 @@ fn validate_registry(reg: &RegistryFile) -> Result<()> {
 /// fsync — losing the rename on power loss would orphan every
 /// registered namespace root). Caller holds [`REGISTRY_LOCK`].
 fn save_registry(reg: &RegistryFile) -> Result<()> {
-    reg.save(&vsdb_get_base_dir())
+    reg.save(&vsdb_try_get_base_dir()?)
 }
 
 /// Resolves a record's root dir.
@@ -1016,9 +1016,10 @@ impl Namespace {
         }
         vsdb_freeze_base_dir();
         super::universe::active()?;
+        let base = vsdb_try_get_base_dir()?;
         let ns = Namespace(Arc::new(NsInner {
             id: DEFAULT_NS_ID,
-            path: vsdb_get_base_dir(),
+            path: base,
             engine: Engine::new()?,
         }));
         Ok(DEFAULT_NS.get_or_init(|| ns).clone())
@@ -1073,10 +1074,10 @@ impl Namespace {
         #[cfg(test)]
         tests::pause_before_freeze();
         // The registry materializes under the default base dir, pinning it.
-        // `vsdb_get_base_dir` acquires `VSDB_BASE_DIR` and freezes
+        // `vsdb_try_get_base_dir` acquires `VSDB_BASE_DIR` and freezes
         // configuration so a racing `vsdb_configure` either completes first
         // (caught by the re-check below) or fails with `BaseDirFrozen`.
-        let base = vsdb_get_base_dir();
+        let base = vsdb_try_get_base_dir()?;
         if vsdb_is_read_only() {
             return Err(VsdbError::ReadOnly {
                 operation: "namespace creation",
@@ -1221,7 +1222,7 @@ impl Namespace {
         // moving the allocator's backing store to another universe
         // under this already-open namespace.
         vsdb_freeze_base_dir();
-        let base = vsdb_get_base_dir();
+        let base = vsdb_try_get_base_dir()?;
 
         let _g = REGISTRY_LOCK.lock();
         // Re-check under the lock: a racing open may have finished.
@@ -1525,7 +1526,7 @@ impl Namespace {
         // freeze contract as open/destroy/relocate, so the returned roots
         // cannot be split from the universe by a later `vsdb_configure`.
         vsdb_freeze_base_dir();
-        let base = vsdb_get_base_dir();
+        let base = vsdb_try_get_base_dir()?;
         let _g = REGISTRY_LOCK.lock();
         let reg = load_registry()?;
         Ok(reg
@@ -1563,7 +1564,7 @@ impl Namespace {
         }
         #[cfg(test)]
         tests::pause_before_freeze();
-        let base = vsdb_get_base_dir();
+        let base = vsdb_try_get_base_dir()?;
         if vsdb_is_read_only() {
             return Err(VsdbError::ReadOnly {
                 operation: "namespace destruction",
@@ -1614,7 +1615,7 @@ impl Namespace {
         }
         #[cfg(test)]
         tests::pause_before_freeze();
-        let base = vsdb_get_base_dir();
+        let base = vsdb_try_get_base_dir()?;
         if vsdb_is_read_only() {
             return Err(VsdbError::ReadOnly {
                 operation: "namespace relocation",
@@ -2120,7 +2121,7 @@ mod tests {
             let uid = super::super::universe::active().unwrap().id;
             let burnt = id;
             save_pending_creates(
-                &vsdb_get_base_dir(),
+                &vsdb_try_get_base_dir().unwrap(),
                 &[PendingCreate {
                     universe: uid,
                     id: burnt,

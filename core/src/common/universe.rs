@@ -3,7 +3,7 @@
 use super::{
     OpenMode, PREFIX_ALLOC_START, atomic_write_file, create_dir_all_durable, engine,
     error::{Result, corrupt},
-    namespace, vsdb_get_base_dir, vsdb_open_mode,
+    namespace, vsdb_open_mode, vsdb_try_get_base_dir,
 };
 use cap_std::{
     ambient_authority,
@@ -97,7 +97,8 @@ pub(crate) fn active() -> Result<&'static Universe> {
         return Ok(universe);
     }
     super::vsdb_freeze_base_dir();
-    initialize(&vsdb_get_base_dir(), vsdb_open_mode())
+    let base = vsdb_try_get_base_dir()?;
+    initialize(&base, vsdb_open_mode())
 }
 
 /// Validate the root format marker. A writable open fills in a missing marker

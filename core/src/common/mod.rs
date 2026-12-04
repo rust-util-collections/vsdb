@@ -280,7 +280,7 @@ pub(crate) use parse_prefix;
 /////////////////////////////////////////////////////////////////////////////
 
 #[inline(always)]
-fn gen_data_dir() -> PathBuf {
+fn gen_data_dir() -> io::Result<PathBuf> {
     let d = env::var_os(BASE_DIR_VAR)
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".vsdb")))
@@ -294,7 +294,7 @@ fn gen_data_dir() -> PathBuf {
             );
             p
         });
-    absolute_base_dir(&d).expect("vsdb: cannot resolve the default base directory")
+    absolute_base_dir(&d)
 }
 
 fn absolute_base_dir(path: &Path) -> io::Result<PathBuf> {
@@ -348,11 +348,35 @@ pub fn vsdb_get_system_dir() -> &'static Path {
 /// per-process temporary directory.
 /// Calling it freezes configuration so a subsequent [`vsdb_configure`] call
 /// returns [`VsdbError::BaseDirFrozen`].
+///
+/// # Panics
+///
+/// Panics when a relative base directory cannot be resolved against the
+/// current working directory, for example after that directory was removed.
+/// Fallible constructors resolve the same configured root without panicking.
 #[inline(always)]
 pub fn vsdb_get_base_dir() -> PathBuf {
+    vsdb_try_get_base_dir().expect("vsdb: cannot resolve the default base directory")
+}
+
+/// Fallible form of [`vsdb_get_base_dir`] for constructors that report
+/// errors instead of panicking.
+///
+/// Resolves and freezes the configured base directory exactly like the
+/// infallible getter. A relative root is anchored to the working directory
+/// at selection time; when that directory is gone, the underlying I/O error
+/// is returned instead of panicking.
+#[doc(hidden)]
+#[inline(always)]
+pub fn vsdb_try_get_base_dir() -> Result<PathBuf> {
     let mut base_dir = VSDB_BASE_DIR.lock();
     vsdb_freeze_base_dir();
-    base_dir.get_or_insert_with(gen_data_dir).clone()
+    if let Some(base) = base_dir.as_ref() {
+        return Ok(base.clone());
+    }
+    let selected = gen_data_dir()?;
+    *base_dir = Some(selected.clone());
+    Ok(selected)
 }
 
 /// Whether the base directory has been frozen (set manually or locked in

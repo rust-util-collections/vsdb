@@ -85,7 +85,10 @@ pub(crate) fn ensure_process_writable(operation: &'static str) -> Result<()> {
     // Freeze configuration under `VSDB_BASE_DIR` before re-checking the mode so
     // a racing `vsdb_configure(VsdbOptions::read_only(..))` cannot flip the
     // process read-only between this guard and the caller's `MapxRaw::new()`.
-    let _ = vsdb_get_base_dir();
+    // The fallible getter reports a base root that cannot be anchored (for
+    // example a relative `VSDB_BASE_DIR` after its working directory was
+    // removed) instead of panicking.
+    let _ = vsdb_try_get_base_dir()?;
     if vsdb_open_mode() == OpenMode::ReadOnly {
         return Err(error::VsdbError::ReadOnly { operation });
     }
