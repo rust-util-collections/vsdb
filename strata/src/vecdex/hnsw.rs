@@ -54,11 +54,11 @@ impl<S: Scalar> Ord for OrdS<S> {
 // ---- Layer assignment --------------------------------------------------
 
 /// Assigns a random layer for a new node using exponential decay.
-pub(crate) fn random_layer(m: usize) -> u8 {
+pub(crate) fn random_layer(m: usize) -> Result<u8> {
     let ml = 1.0 / (m as f64).ln();
-    let r: f64 = rand::random();
+    let r = crate::common::try_os_random_f64()?;
     let l = (-r.max(f64::MIN_POSITIVE).ln() * ml).floor() as u8;
-    l.min(32)
+    Ok(l.min(32))
 }
 
 // ---- Adjacency read abstraction ------------------------------------------
@@ -438,7 +438,7 @@ mod tests {
     fn random_layer_distribution() {
         let mut counts = [0u32; 33];
         for _ in 0..10000 {
-            let l = random_layer(16) as usize;
+            let l = random_layer(16).unwrap() as usize;
             counts[l] += 1;
         }
         assert!(counts[0] > counts[1]);

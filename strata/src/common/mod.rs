@@ -103,6 +103,60 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Fills `dst` from the operating system's random source.
+///
+/// Unlike `rand::random`, this does not touch thread-local generator state
+/// and therefore stays available inside a TLS finalizer, where collection
+/// constructors may run during thread teardown.
+pub(crate) fn os_random_bytes(dst: &mut [u8]) {
+    try_os_random_bytes(dst).expect("vsdb: OS randomness unavailable");
+}
+
+/// Fallible form of [`os_random_bytes`] for operations that report errors.
+pub(crate) fn try_os_random_bytes(dst: &mut [u8]) -> Result<()> {
+    #[cfg(test)]
+    if tests::os_randomness_failure() {
+        return Err(VsdbError::Io(std::io::Error::other(
+            "injected OS randomness failure",
+        )));
+    }
+    vsdb_os_random_bytes(dst)
+}
+
+/// Returns 8 bytes of operating-system randomness as a `u64`.
+pub(crate) fn os_random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    os_random_bytes(&mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
+/// Fallible form of [`os_random_u64`] for operations that report errors.
+pub(crate) fn try_os_random_u64() -> Result<u64> {
+    let mut bytes = [0u8; 8];
+    try_os_random_bytes(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Returns an operating-system random value in `[0, 1)`.
+///
+/// Fallible form for operations that report randomness errors instead of
+/// panicking.
+pub(crate) fn try_os_random_f64() -> Result<f64> {
+    // 53 random bits — the f64 mantissa precision — scaled to the unit
+    // interval, matching the distribution of `rand::random::<f64>()`.
+    Ok((try_os_random_u64()? >> 11) as f64 * (1.0 / (1u64 << 53) as f64))
+}
+
+/// Returns an operating-system random value below `bound`.
+///
+/// Uses the upper half of a 128-bit product, so the modulo bias is below
+/// `2^-64` without a rejection loop. Fallible form for operations that
+/// report randomness errors instead of panicking.
+pub(crate) fn try_os_random_below(bound: u64) -> Result<u64> {
+    debug_assert!(bound > 0);
+    Ok(((try_os_random_u64()? as u128 * bound as u128) >> 64) as u64)
+}
+
 /// Type tag written by this version: the hash of the full Rust type name.
 ///
 /// The tag exists to reject restoring a handle as the wrong type (a false
@@ -234,11 +288,14 @@ mod type_tag_test {
 }
 
 #[cfg(test)]
+pub(crate) use tests::inject_os_randomness_failure;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{HnswConfig, L2, SlotDex, VecDexL2};
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         env,
         panic::catch_unwind,
         path::PathBuf,
@@ -251,6 +308,25 @@ mod tests {
     thread_local! {
         static BEFORE_FREEZE_HOOK: RefCell<Option<FreezeRendezvous>> =
             const { RefCell::new(None) };
+        static FAIL_OS_RANDOMNESS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn os_randomness_failure() -> bool {
+        FAIL_OS_RANDOMNESS.with(Cell::get)
+    }
+
+    pub(crate) struct OsRandomFailureGuard;
+
+    impl Drop for OsRandomFailureGuard {
+        fn drop(&mut self) {
+            FAIL_OS_RANDOMNESS.with(|flag| flag.set(false));
+        }
+    }
+
+    pub(crate) fn inject_os_randomness_failure() -> OsRandomFailureGuard {
+        let was_set = FAIL_OS_RANDOMNESS.with(|flag| flag.replace(true));
+        assert!(!was_set, "OS randomness failure already injected");
+        OsRandomFailureGuard
     }
 
     pub(super) fn pause_before_freeze() {

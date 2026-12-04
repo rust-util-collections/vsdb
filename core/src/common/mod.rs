@@ -559,13 +559,69 @@ pub fn vsdb_flush() {
     namespace::flush_all_open();
 }
 
+/// Fills `dst` with operating-system randomness without touching any
+/// thread-local generator state.
+///
+/// `rand::random` panics when its thread-local generator has already been
+/// destroyed during TLS teardown. OS randomness keeps working inside a
+/// finalizer, where collection constructors may legitimately run.
+#[doc(hidden)]
+pub fn vsdb_os_random_bytes(dst: &mut [u8]) -> Result<()> {
+    #[cfg(test)]
+    if tests::os_randomness_failure() {
+        return Err(VsdbError::Io(io::Error::other(
+            "injected OS randomness failure",
+        )));
+    }
+    use rand::{TryRng, rngs::SysRng};
+    SysRng
+        .try_fill_bytes(dst)
+        .map_err(|error| VsdbError::Io(io::Error::other(error)))
+}
+
+/// Returns 16 bytes of operating-system randomness as a `u128`.
+///
+/// Fallible form for callers that must report a randomness failure
+/// instead of unwinding.
+pub(crate) fn try_os_random_u128() -> Result<u128> {
+    let mut bytes = [0u8; 16];
+    vsdb_os_random_bytes(&mut bytes)?;
+    Ok(u128::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+pub(crate) use tests::inject_os_randomness_failure;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{
+        cell::Cell,
         io::Write,
         panic::{AssertUnwindSafe, catch_unwind},
     };
+
+    thread_local! {
+        static FAIL_OS_RANDOMNESS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn os_randomness_failure() -> bool {
+        FAIL_OS_RANDOMNESS.with(Cell::get)
+    }
+
+    pub(crate) struct OsRandomFailureGuard;
+
+    impl Drop for OsRandomFailureGuard {
+        fn drop(&mut self) {
+            FAIL_OS_RANDOMNESS.with(|flag| flag.set(false));
+        }
+    }
+
+    pub(crate) fn inject_os_randomness_failure() -> OsRandomFailureGuard {
+        let was_set = FAIL_OS_RANDOMNESS.with(|flag| flag.replace(true));
+        assert!(!was_set, "OS randomness failure already injected");
+        OsRandomFailureGuard
+    }
 
     #[test]
     fn atomic_write_with_removes_staging_file_on_writer_panic() {

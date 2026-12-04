@@ -176,7 +176,7 @@ pub(crate) fn initialize(base: &Path, mode: OpenMode) -> Result<&'static Univers
             check_format_marker(base, true)?;
             namespace::bootstrap_registry(base)?;
             atomic_write_file(&base.join(CEILING), &PREFIX_ALLOC_START.to_le_bytes())?;
-            let id = rand::random();
+            let id = super::try_os_random_u128()?;
             atomic_write_file(&base.join(HEADER), &header_bytes(id))?;
             id
         }
@@ -459,6 +459,43 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for the universe lock handoff");
+    }
+
+    #[test]
+    fn bootstrap_propagates_os_randomness_failure() {
+        const ROLE: &str = "VSDB_UNIVERSE_RANDOM_FAILURE";
+        if env::var_os(ROLE).is_some() {
+            let dir = env::temp_dir().join(format!(
+                "vsdb-universe-random-failure-{}",
+                rand::random::<u128>()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let fail = crate::common::inject_os_randomness_failure();
+            let result = vsdb_configure(VsdbOptions::new(&dir));
+            drop(fail);
+            assert!(
+                matches!(result, Err(crate::VsdbError::Io(_))),
+                "expected an I/O error from bootstrap, got {result:?}"
+            );
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "common::universe::tests::bootstrap_propagates_os_randomness_failure",
+                "--nocapture",
+            ])
+            .env(ROLE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child stdout:\n{}\nchild stderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

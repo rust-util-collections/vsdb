@@ -1020,7 +1020,7 @@ where
         vector: &[S],
     ) -> Result<()> {
         let node_id = txn.state.next_node_id;
-        let node_layer = random_layer(config.m);
+        let node_layer = random_layer(config.m)?;
 
         txn.put_vec(node_id, vector);
         txn.rows
@@ -1579,7 +1579,6 @@ where
     /// handle/ID reference before dropping the old index.
     pub fn compact(&mut self) -> Result<()> {
         ensure_writable(&self.namespace(), "vector index compaction")?;
-        use rand::seq::SliceRandom;
 
         let view = self.store.read_view();
         let state = GraphState::try_read_view(&view)?;
@@ -1634,7 +1633,13 @@ where
         drop(reverse);
         drop(vectors);
         drop(view);
-        pairs.shuffle(&mut rand::rng());
+        // Fisher-Yates with OS randomness: compaction is a public
+        // maintenance API and may run from a TLS finalizer, where the
+        // thread-local `rand` generator is already destroyed.
+        for i in (1..pairs.len()).rev() {
+            let j = crate::common::try_os_random_below(i as u64 + 1)? as usize;
+            pairs.swap(i, j);
+        }
 
         let mut txn = Txn::new(&self.store, state.cleared(), self.config.dim);
         txn.rows.wipe();

@@ -3472,3 +3472,36 @@ fn remove_ignores_stale_deleted_and_self_neighbors_during_reconnection() {
         assert_bidirectional(&idx);
     }
 }
+
+#[test]
+fn mutations_propagate_os_randomness_failure_without_publishing() {
+    let mut index = VecDexL2::<u64>::new(HnswConfig {
+        dim: 2,
+        m: 4,
+        m_max0: 8,
+        ef_construction: 8,
+        ef_search: 8,
+    })
+    .unwrap();
+    {
+        let _fail = crate::common::inject_os_randomness_failure();
+        assert!(matches!(
+            index.insert(&7, &[1.0, 2.0]),
+            Err(VsdbError::Io(_))
+        ));
+    }
+    assert_eq!(index.len(), 0);
+    for key in 0..4 {
+        index.insert(&key, &[key as f32, 0.0]).unwrap();
+    }
+    {
+        let _fail = crate::common::inject_os_randomness_failure();
+        assert!(matches!(index.compact(), Err(VsdbError::Io(_))));
+    }
+    assert_eq!(index.len(), 4);
+    index.compact().unwrap();
+    assert_eq!(index.len(), 4);
+    for key in 0..4 {
+        assert_eq!(index.get(&key), Some(vec![key as f32, 0.0]));
+    }
+}

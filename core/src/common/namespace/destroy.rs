@@ -340,7 +340,10 @@ fn remove_entry(location: Name, expected: &Identity) -> io::Result<()> {
     if !expected.matches(&parent, name)? {
         return sync_existing_dir(&parent);
     }
-    let staging = format!(".vsdb-destroy-{:032x}", rand::random::<u128>());
+    let staging = format!(
+        ".vsdb-destroy-{:032x}",
+        crate::common::try_os_random_u128().map_err(io::Error::other)?
+    );
     let mut options = DirBuilder::new();
     let options = options.recursive(false);
     #[cfg(unix)]

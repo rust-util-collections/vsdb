@@ -1648,3 +1648,20 @@ fn intermediate_marked_resume_handles_deep_chain_without_stack_overflow() {
     assert!(nodes[depth].is_dead() && nodes[depth].no_children());
     assert_eq!(recovered.get("k1500").as_deref(), Some(b"v1500".as_slice()));
 }
+
+#[test]
+fn clone_in_propagates_os_randomness_failure_before_copying() {
+    let mut root = DagMapRaw::new(None);
+    root.insert(b"k", b"v");
+    let ns = Namespace::create().unwrap();
+    let id = ns.id();
+    {
+        let _fail = crate::common::inject_os_randomness_failure();
+        assert!(matches!(root.clone_in(&ns), Err(VsdbError::Io(_))));
+    }
+    let copy = root.clone_in(&ns).unwrap();
+    assert_eq!(copy.get(b"k").as_deref(), Some(b"v".as_slice()));
+    drop(copy);
+    ns.close().unwrap();
+    Namespace::destroy(id).unwrap();
+}

@@ -1888,6 +1888,55 @@ mod tests {
         destroyed.expect("destroy finishes after the root is replaced");
     }
 
+    #[test]
+    fn destroy_propagates_os_randomness_failure() {
+        const ROLE: &str = "VSDB_DESTROY_RANDOM_FAILURE_ROLE";
+        const SCRATCH: &str = "VSDB_DESTROY_RANDOM_FAILURE_SCRATCH";
+        if env::var_os(ROLE).is_some() {
+            let scratch = PathBuf::from(env::var_os(SCRATCH).unwrap());
+            let base = scratch.join("base");
+            vsdb_configure(VsdbOptions::new(&base)).unwrap();
+            let ns = Namespace::create_with(NamespaceOpts {
+                shards: 1,
+                ..Default::default()
+            })
+            .unwrap();
+            let id = ns.id();
+            ns.close().unwrap();
+            let fail = crate::common::inject_os_randomness_failure();
+            let result = Namespace::destroy(id);
+            drop(fail);
+            assert!(
+                matches!(result, Err(VsdbError::Io(_))),
+                "expected an I/O error from destroy, got {result:?}"
+            );
+            return;
+        }
+
+        let scratch = std::env::temp_dir().join(format!(
+            "vsdb-destroy-random-failure-{}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir_all(&scratch).unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "common::namespace::tests::destroy_propagates_os_randomness_failure",
+                "--nocapture",
+            ])
+            .env(ROLE, "1")
+            .env(SCRATCH, &scratch)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child stdout:\n{}\nchild stderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn destroy_refuses_and_preserves_a_dangling_symlink_at_the_root() {

@@ -330,7 +330,7 @@ impl DagMapRaw {
                 node
             }
             None => {
-                let dag_id = rand::random();
+                let dag_id = crate::common::os_random_u64();
                 let mut node = Self {
                     store: MapxRaw::new(),
                     dag_id,
@@ -1152,7 +1152,7 @@ impl DagMapRaw {
             }
             sources.insert(node.id(), node);
         }
-        let dag_id = rand::random();
+        let dag_id = crate::common::try_os_random_u64()?;
         let mut copies = HashMap::<u64, Self>::new();
         let copy_graph = (|| -> Result<()> {
             for (&id, node) in &sources {
