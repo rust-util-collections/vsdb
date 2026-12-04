@@ -218,6 +218,21 @@ pub fn atomic_write_file_with(
             Err(e) => return Err(e.into()),
         }
     };
+    struct StagingFile<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for StagingFile<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut staging = StagingFile {
+        path: &tmp,
+        armed: true,
+    };
     let result: Result<()> = (|| {
         write(&mut f)?;
         f.sync_all()?;
@@ -230,8 +245,8 @@ pub fn atomic_write_file_with(
         fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    if result.is_ok() {
+        staging.armed = false;
     }
     result
 }
@@ -518,4 +533,40 @@ pub fn vsdb_flush() {
         return;
     }
     namespace::flush_all_open();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    #[test]
+    fn atomic_write_with_removes_staging_file_on_writer_panic() {
+        let dir = env::temp_dir().join(format!(
+            "vsdb-atomic-write-panic-{}",
+            rand::random::<u128>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        fs::write(&target, b"old").unwrap();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            atomic_write_file_with(&target, |file| {
+                file.write_all(b"partial")?;
+                panic!("injected streaming-writer panic");
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "staging file leaked: {entries:?}");
+        assert_eq!(entries[0], "target");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
