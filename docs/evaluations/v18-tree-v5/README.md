@@ -55,8 +55,8 @@ build the recorded revisions in separate worktrees and Cargo target
 directories, pin trials to CPU 4 and use fresh databases.
 
 ```sh
-scan_dir=$(mktemp -d)
+scan_dir=$(mktemp -d "${TMPDIR:-/tmp}/vsdb-tree-scan.XXXXXX") || exit 1
 bash "$d/reproduce.sh" "$PWD" "$scan_dir"
-point_dir=$(mktemp -d)
+point_dir=$(mktemp -d "${TMPDIR:-/tmp}/vsdb-tree-point.XXXXXX") || exit 1
 bash "$d/projection/reproduce.sh" "$PWD" "$point_dir"
 ```

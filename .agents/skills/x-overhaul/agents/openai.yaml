@@ -1,6 +1,6 @@
 interface:
   display_name: "vsdb Overhaul"
-  short_description: "Review and repair one scope in validated local commits"
-  default_prompt: "Use $x-overhaul to review and repair one scope in validated local commits in this repository."
+  short_description: "Reconcile docs, review and repair one scope locally"
+  default_prompt: "Use $x-overhaul to reconcile documentation, review and repair one scope in validated local commits in this repository."
 policy:
   allow_implicit_invocation: false

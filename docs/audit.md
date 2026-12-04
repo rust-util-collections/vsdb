@@ -46,8 +46,21 @@
 ---
 
 ### [LOW] benches: fixtures and persisted state are not isolated from measured work
-- **Where**: `core/benches/units/batch_write.rs`, `strata/benches/versioned.rs`, `strata/benches/units/concurrent.rs`, `strata/benches/slotdex.rs`, `strata/benches/trie_bench.rs`, `strata/benches/vecdex.rs`
-- **What**: Several timed closures build fixtures (fresh maps, prepopulation, rollback/discard state) or reuse a map that grows across thread-count runs; `gc_bench` measures an already-cleaned graph after warmup. The VecDex insert benches time `clear()`, and `bench_insert` also times vector generation. Fresh collections are also never wiped, so storage grows during a run.
+- **Where**: `core/benches/units/batch_write.rs` (`single_inserts`), `strata/benches/versioned.rs` (`single_branch_crud` remove bench, `gc_bench`), `strata/benches/units/concurrent.rs`, `strata/benches/slotdex.rs` (`slot_write`, `slot_growth_checks`), `strata/benches/trie_bench.rs`, `strata/benches/vecdex.rs` (`bench_insert`, `bench_insert_batch`)
+- **What**: Measured routines mix fixture work and cleanup with the operation
+  under test. `strata/benches/vecdex.rs` times `clear()` inside both insert
+  benches, and `bench_insert` also generates each vector in the measured
+  routine. `strata/benches/slotdex.rs` clears after the timed loops in
+  `slot_write`, but `slot_growth_checks` times `clear()` inside its
+  `batch_10000_and_clear` iteration. `strata/benches/versioned.rs` restores
+  its remove fixture with `discard` inside the per-sample batch loop before
+  timing, while `gc_bench` times an already-cleaned graph after warmup.
+  `core/benches/units/batch_write.rs` creates a fresh map per iteration and
+  drops it without wiping its rows. Concurrent benches either reuse one map
+  across thread-count runs or create fresh maps per sample without wiping
+  them; fresh maps burn prefixes and leave rows behind. Trie benches rebuild
+  fixtures inside some timed calls. Persisted state can therefore grow during
+  a run even where a timed `clear()` publishes a range wipe.
 - **Reason**: These affect benchmark interpretation and disk usage, not library correctness or durability. Fixing them is a benchmark-tooling overhaul (Criterion `iter_batched` fixtures, per-sample state reset, and bench-owned directory cleanup) that should be validated separately from this correctness pass; the numbers remain comparable within a single run only with that caveat.
 
 ---
@@ -57,9 +70,3 @@
 - **Where**: `docs/evaluations/v18-tree-v5/stock/geometry.rs` (`main`)
 - **What**: The stock tree report says the probe confirmed 16 shards, a 16 MiB shard write buffer, four immutable generations and 268,435,456 bytes for each shared cache store. The probe asserts only the first three; the segmented and overflow capacities are printed, so a capacity change still exits successfully.
 - **Reason**: The probe's printed geometry is recorded in `stock/host.json` under `final_observed_geometry`, and that receipt carries the probe's SHA-256. Adding assertions would change the recorded probe identity and invalidate the historical evidence it documents. The probe is a reproduction aid for a named revision, not a live workspace gate.
-
----
-
-## Rejected
-
-*None.*

@@ -56,7 +56,7 @@ filesystem. The builder creates separate release worktrees. The
 
 ```sh
 d=docs/evaluations/v18-vecdex-v5
-s=$(mktemp -d /tmp/vsdb-vecdex.XXXXXXXX)
+s=$(mktemp -d "${TMPDIR:-/tmp}/vsdb-vecdex.XXXXXX") || exit 1
 mkdir "$s/results"
 python3 "$d/build.py" . "$s/bin" 6ddaed9 v4
 for width in 1 8 32; do python3 "$d/build.py" . "$s/bin" dd07a00 "$width"; done

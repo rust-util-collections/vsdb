@@ -54,11 +54,15 @@ Dirty tree OK; clear ownership required.
 
 - No `stash` / `clean` / `checkout --` / `restore` / destructive `reset` to fake a clean tree.
 - Never touch unrelated baseline (revert, overwrite, stage, commit).
-- Standalone reviews report findings in the response. Preserve unrelated registry
-  edits when recording a disposition during a repair or commit.
+- Standalone reviews record every confirmed finding in the findings registry
+  (`docs/audit.md`); that registry edit is the review's only change to tracked
+  files, and the review neither stages nor commits it. Report the entries in the
+  response too. Preserve unrelated registry entries and record disposition
+  changes when repairing or committing.
 - If a needed fix overlaps baseline and cannot be separated safely → stop and report.
-- Review agents read-only. Parallelism: investigation/validation only. Edits and
-  commits on one tree: sequential.
+- Review agents keep the checkout read-only apart from the findings registry.
+  Parallelism: investigation/validation only. Edits and commits on one tree:
+  sequential.
 
 ## 3. Atomic commit units
 
@@ -81,12 +85,16 @@ One issue / root cause / behavior change → one commit.
   remove it after:
 
   ```bash
-  wt=$(mktemp -d /tmp/vsdb-wt.XXXXXX); git worktree add --detach "$wt" HEAD
-  git diff HEAD -- <unit paths> | git -C "$wt" apply --index  # copy unit's untracked files too
-  scratch=$(mktemp -d /tmp/vsdb-test.XXXXXX)
+  wt=; patch=; scratch=
+  trap '[ -z "$wt" ] || git worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"; [ -z "$patch" ] || rm -f "$patch"; [ -z "$scratch" ] || rm -rf "$scratch"' EXIT
+  wt=$(mktemp -d /tmp/vsdb-wt.XXXXXX) || exit 1
+  patch=$(mktemp /tmp/vsdb-patch.XXXXXX) || exit 1
+  scratch=$(mktemp -d /tmp/vsdb-test.XXXXXX) || exit 1
+  git worktree add --detach "$wt" HEAD || exit 1
+  git diff --binary HEAD -- <unit paths> > "$patch" || exit 1
+  [ ! -s "$patch" ] || git -C "$wt" apply --index "$patch" || exit 1
+  # Copy the unit's untracked files into "$wt" too.
   (cd "$wt" && CARGO_TARGET_DIR="$wt/target" VSDB_BASE_DIR="$scratch" cargo test -p <pkg> <filter>)
-  rm -rf "$scratch"
-  git worktree remove --force "$wt"
   ```
 - Give independently built revisions separate Cargo target directories. Prototype patches may
   carry the same VSDB package version. Record the executable digest when a comparison depends
@@ -94,9 +102,17 @@ One issue / root cause / behavior change → one commit.
 - Unique prefixes separate collections inside the open root. They do not keep
   tests off `$HOME/.vsdb`. The agent uses bare Cargo (`cargo test`,
   `cargo clippy`, `cargo check`, `cargo fmt`), not make targets, unless the user
-  explicitly asks for one. Every `cargo test` is launched with
-  `VSDB_BASE_DIR="$(mktemp -d /tmp/vsdb-test.XXXXXX)"` in the parent shell;
-  remove only that directory afterward. Do not set the variable inside a test.
+  explicitly asks for one. Every `cargo test` runs in a parent shell that
+  allocates its own scratch root first, then exports the variable so child
+  processes inherit it; remove only that directory afterward. Do not set the
+  variable inside a test.
+
+  ```bash
+  VSDB_BASE_DIR="$(mktemp -d /tmp/vsdb-test.XXXXXX)" || exit 1
+  export VSDB_BASE_DIR
+  trap 'rm -rf "$VSDB_BASE_DIR"' EXIT
+  cargo test -p <pkg> <filter>
+  ```
   `make test`, `make all`, and `make bench` use their own per-invocation scratch
   root for their database and temporary files. Cleanup removes only that root.
 - Storage-failure and restart regressions use focused test doubles or isolated

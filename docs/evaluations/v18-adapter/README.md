@@ -111,7 +111,7 @@ fingerprints, run these commands in this directory. Each `diff` should
 produce empty output.
 
 ```sh
-out=$(mktemp -d)
+out=$(mktemp -d "${TMPDIR:-/tmp}/vsdb-adapter.XXXXXX") || exit 1
 python3 -B summarize.py runs.jsonl.gz --builds builds.json > "$out/buffers.csv"
 diff -u summary.csv "$out/buffers.csv"
 python3 -B summarize.py allocations.jsonl.gz --allocations-only --builds builds.json > "$out/allocations.csv"
@@ -129,7 +129,7 @@ Keep each revision's Cargo target directory separate.
 
 ```sh
 d="$PWD/docs/evaluations/v18-adapter"
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/vsdb-adapter-work.XXXXXX") || exit 1
 mkdir "$work/scratch"
 btrfs property set "$work/scratch" compression none
 git worktree add --detach "$work/v4" 6ddaed9

@@ -40,9 +40,10 @@ Keep the ledger across commits. Stage only freeze set + this-invocation fix/form
    they do not choose that root.
 
    ```bash
-   scratch=$(mktemp -d /tmp/vsdb-test.XXXXXX)
-   VSDB_BASE_DIR="$scratch" cargo test -p vsdb_core <filter>
-   rm -rf "$scratch"
+   scratch=$(mktemp -d /tmp/vsdb-test.XXXXXX) || exit 1
+   trap 'rm -rf "$scratch"' EXIT
+   export VSDB_BASE_DIR="$scratch"
+   cargo test -p vsdb_core <filter>
    ```
 
    Select the smallest test that actually exercises the changed operation.
@@ -91,13 +92,14 @@ After last behavior commit (once per stable code state):
 2. `cargo clippy --workspace`
 3. `cargo check --workspace --tests`
 4. `cargo check --workspace --benches`
-5. `VSDB_BASE_DIR="$scratch" cargo test --workspace --tests`
-6. `VSDB_BASE_DIR="$scratch" cargo test --workspace --release --tests`
-7. `VSDB_BASE_DIR="$scratch" cargo test --workspace --doc`
+5. `cargo test --workspace --tests`
+6. `cargo test --workspace --release --tests`
+7. `cargo test --workspace --doc`
 
-`scratch` is `mktemp -d /tmp/vsdb-test.XXXXXX`, created in the parent shell
-before step 5 and removed after step 7. Steps 1–4 do not open a database.
-One scratch directory covers steps 5–7; do not point them at `$HOME/.vsdb`.
+Before each of steps 5–7, create a fresh `mktemp -d /tmp/vsdb-test.XXXXXX`
+in the parent shell, export it as `VSDB_BASE_DIR`, and remove only that
+directory after the step. Steps 1–4 do not open a database. Do not point any
+test at `$HOME/.vsdb`.
 Record the host OS, architecture and exact code revision for the gate.
 The [CI workflow](../../.github/workflows/rust.yml) selects Ubuntu and also
 runs the [Makefile](../../Makefile) scratch-isolation check under `make lint`.

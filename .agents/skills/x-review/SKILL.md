@@ -1,6 +1,6 @@
 ---
 name: x-review
-description: Inspect a selected Git scope and report evidence-backed defects. Use only when the user explicitly invokes $x-review.
+description: Inspect a selected Git scope, record verified defects in the findings registry and report evidence-backed results. Use only when the user explicitly invokes $x-review.
 ---
 
 # Review a change
