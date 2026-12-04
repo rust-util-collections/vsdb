@@ -87,6 +87,22 @@ The crate exports `VecDexL2<K>` and `VecDexCosine<K>` for `f32` vectors.
 `VecDexL2F64<K>` and `VecDexCosineF64<K>` select `f64`. Implement
 `DistanceMetric<S>` to supply a custom metric.
 
+`new_in` validates the configuration and checks process writability before
+evaluating the metric's `Default`, then evaluates it inside the selected
+namespace. Both `new_in` and `new_with_metric_in` serialize the metric schema
+inside that same scope. A custom metric that creates collections or calls
+`Namespace::current()` while defaulting or serializing therefore observes the
+index's namespace. `new` performs the same configuration and writability
+checks before resolving the ambient namespace and evaluating `Default`.
+The serialized metric schema and its 9-byte binding are immutable after
+creation. Handle serialization (`save_meta`, postcard and `Clone`) and
+`clone_in` reuse that binding and never re-run the metric serializer, so they
+do not depend on the ambient scope. Restoring (`from_meta`, postcard)
+deserializes the persisted metric parameters inside the restored handle's
+owning namespace. `clone_in` preserves the source metric parameters even when
+the destination namespace differs; a subsequent clone of that copy continues
+to carry them.
+
 ### Runtime metric selection
 
 ```rust

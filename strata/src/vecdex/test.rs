@@ -2203,7 +2203,11 @@ fn schema_checks_parameterized_metric_at_open() {
     assert_eq!(&frame[..8], b"VSTYPE04");
     assert_eq!(frame.len(), 36 + 9);
     assert_eq!(frame[36], 2);
-    index.metric = Weighted(2.);
+    // A handle whose binding reflects different metric parameters must be
+    // rejected against the stored schema row at open.
+    index.binding = schema_binding(
+        &VecDex::<u32, Weighted>::schema_bytes(&index.config, &Weighted(2.)).unwrap(),
+    );
     let wrong = postcard::to_allocvec(&index).unwrap();
     assert!(postcard::from_bytes::<VecDex<u32, Weighted>>(&wrong).is_err());
 }
@@ -3779,4 +3783,274 @@ fn new_in_keeps_explicit_namespace_during_tls_teardown() {
     drop(ns);
     crate::Namespace::close_by_id(ns_id).unwrap();
     crate::Namespace::destroy(ns_id).unwrap();
+}
+
+/// Serializes the metric while checking that the ambient namespace is the
+/// requested one, so a missing scope becomes a schema error.
+#[derive(Clone, Debug)]
+struct ScopedSerializerMetric {
+    namespace: u64,
+}
+
+impl Default for ScopedSerializerMetric {
+    fn default() -> Self {
+        Self {
+            namespace: crate::Namespace::current().id(),
+        }
+    }
+}
+
+impl serde::Serialize for ScopedSerializerMetric {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let current = crate::Namespace::current().id();
+        if current != self.namespace {
+            return Err(serde::ser::Error::custom(format!(
+                "metric serialized under namespace {current}, expected {}",
+                self.namespace
+            )));
+        }
+        serializer.serialize_u64(self.namespace)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ScopedSerializerMetric {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(Self {
+            namespace: <u64 as serde::Deserialize>::deserialize(deserializer)?,
+        })
+    }
+}
+
+impl DistanceMetric for ScopedSerializerMetric {
+    fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
+        L2.distance(a, b)
+    }
+}
+
+#[test]
+fn metric_serialization_runs_inside_the_requested_namespace() {
+    let ns = crate::Namespace::create().unwrap();
+    let id = ns.id();
+    let config = HnswConfig {
+        dim: 1,
+        ..Default::default()
+    };
+    let index =
+        VecDex::<u64, ScopedSerializerMetric>::new_in(&ns, config.clone()).unwrap();
+    assert_eq!(index.namespace().id(), id);
+    assert_eq!(index.metric().namespace, id);
+
+    let explicit = VecDex::<u64, ScopedSerializerMetric>::new_with_metric_in(
+        &ns,
+        ScopedSerializerMetric { namespace: id },
+        config,
+    )
+    .unwrap();
+    assert_eq!(explicit.namespace().id(), id);
+    assert_eq!(explicit.metric().namespace, id);
+
+    // Handle operations run outside `ns.scope(...)` here. Reusing the
+    // immutable creation-time binding avoids re-running the metric serializer
+    // under the ambient namespace.
+    let meta = index.save_meta().unwrap();
+    let serialized = postcard::to_allocvec(&index).unwrap();
+
+    let cloned = index.clone();
+    assert_eq!(cloned.namespace().id(), id);
+    assert_eq!(cloned.metric().namespace, id);
+
+    let restored = VecDex::<u64, ScopedSerializerMetric>::from_meta(meta).unwrap();
+    assert_eq!(restored.namespace().id(), id);
+    assert_eq!(restored.metric().namespace, id);
+
+    let decoded: VecDex<u64, ScopedSerializerMetric> =
+        postcard::from_bytes(&serialized).unwrap();
+    assert_eq!(decoded.namespace().id(), id);
+    assert_eq!(decoded.metric().namespace, id);
+
+    let destination = crate::Namespace::create().unwrap();
+    let destination_id = destination.id();
+    let copied = index.clone_in(&destination).unwrap();
+    assert_eq!(copied.namespace().id(), destination_id);
+    assert_eq!(copied.metric().namespace, id);
+
+    drop(copied);
+    drop(destination);
+    crate::Namespace::close_by_id(destination_id).unwrap();
+    crate::Namespace::destroy(destination_id).unwrap();
+
+    drop(index);
+    drop(explicit);
+    drop(cloned);
+    drop(restored);
+    drop(decoded);
+    ns.close().unwrap();
+    crate::Namespace::destroy(id).unwrap();
+}
+
+/// Serializes and deserializes the metric only inside its owning namespace,
+/// rejecting the default namespace during restore.
+#[derive(Clone, Debug)]
+struct ScopedCodecMetric {
+    namespace: u64,
+}
+
+impl Default for ScopedCodecMetric {
+    fn default() -> Self {
+        Self {
+            namespace: crate::Namespace::current().id(),
+        }
+    }
+}
+
+impl serde::Serialize for ScopedCodecMetric {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let current = crate::Namespace::current().id();
+        if current != self.namespace {
+            return Err(serde::ser::Error::custom(format!(
+                "metric serialized under namespace {current}, expected {}",
+                self.namespace
+            )));
+        }
+        serializer.serialize_u64(self.namespace)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ScopedCodecMetric {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let namespace = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+        let current = crate::Namespace::current().id();
+        if current == crate::DEFAULT_NS_ID || current != namespace {
+            return Err(serde::de::Error::custom(format!(
+                "metric deserialized under namespace {current}, expected {namespace}"
+            )));
+        }
+        Ok(Self { namespace })
+    }
+}
+
+impl DistanceMetric for ScopedCodecMetric {
+    fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
+        L2.distance(a, b)
+    }
+}
+
+#[test]
+fn copied_handles_serialize_after_the_source_namespace_scope_ends() {
+    let ns = crate::Namespace::create().unwrap();
+    let id = ns.id();
+    let config = HnswConfig {
+        dim: 1,
+        ..Default::default()
+    };
+    let mut index =
+        VecDex::<u64, ScopedSerializerMetric>::new_in(&ns, config.clone()).unwrap();
+    index.insert(&1, &[1.0]).unwrap();
+
+    let destination = crate::Namespace::create().unwrap();
+    let destination_id = destination.id();
+    let copied = index.clone_in(&destination).unwrap();
+    assert_eq!(copied.namespace().id(), destination_id);
+    assert_eq!(copied.metric().namespace, id);
+
+    // No `ns.scope(...)` is active. Every handle operation below must reuse
+    // the binding of the schema bytes written at creation.
+    let meta = copied.save_meta().unwrap();
+    let encoded = postcard::to_allocvec(&copied).unwrap();
+    let cloned = copied.clone();
+    assert_eq!(cloned.namespace().id(), destination_id);
+    assert_eq!(cloned.metric().namespace, id);
+
+    let third = crate::Namespace::create().unwrap();
+    let third_id = third.id();
+    let chained = copied.clone_in(&third).unwrap();
+    assert_eq!(chained.namespace().id(), third_id);
+    assert_eq!(chained.metric().namespace, id);
+
+    let restored = VecDex::<u64, ScopedSerializerMetric>::from_meta(meta).unwrap();
+    assert_eq!(restored.namespace().id(), destination_id);
+    assert_eq!(restored.metric().namespace, id);
+    let decoded: VecDex<u64, ScopedSerializerMetric> =
+        postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded.namespace().id(), destination_id);
+    assert_eq!(decoded.metric().namespace, id);
+
+    drop(chained);
+    drop(cloned);
+    drop(restored);
+    drop(decoded);
+    drop(copied);
+    drop(index);
+    drop(third);
+    crate::Namespace::close_by_id(third_id).unwrap();
+    crate::Namespace::destroy(third_id).unwrap();
+    drop(destination);
+    crate::Namespace::close_by_id(destination_id).unwrap();
+    crate::Namespace::destroy(destination_id).unwrap();
+    ns.close().unwrap();
+    crate::Namespace::destroy(id).unwrap();
+}
+
+#[test]
+fn restore_decodes_metric_parameters_inside_the_owning_namespace() {
+    let ns = crate::Namespace::create().unwrap();
+    let id = ns.id();
+    let config = HnswConfig {
+        dim: 1,
+        ..Default::default()
+    };
+    let mut index = VecDex::<u64, ScopedCodecMetric>::new_in(&ns, config).unwrap();
+    index.insert(&1, &[1.0]).unwrap();
+    let meta = index.save_meta().unwrap();
+    let encoded = postcard::to_allocvec(&index).unwrap();
+
+    // Control: the same restore inside the owning scope also works.
+    let in_scope =
+        ns.scope(|| VecDex::<u64, ScopedCodecMetric>::from_meta(meta).unwrap());
+    assert_eq!(in_scope.metric().namespace, id);
+
+    // Both restore paths must enter the store's owning namespace even when
+    // the caller has no ambient scope.
+    let restored = VecDex::<u64, ScopedCodecMetric>::from_meta(meta).unwrap();
+    assert_eq!(restored.namespace().id(), id);
+    assert_eq!(restored.metric().namespace, id);
+    let decoded: VecDex<u64, ScopedCodecMetric> =
+        postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded.namespace().id(), id);
+    assert_eq!(decoded.metric().namespace, id);
+
+    // A cross-namespace copy keeps the source metric value instead of
+    // re-deserializing its parameters in the destination namespace.
+    let destination = crate::Namespace::create().unwrap();
+    let destination_id = destination.id();
+    let copied = index.clone_in(&destination).unwrap();
+    assert_eq!(copied.namespace().id(), destination_id);
+    assert_eq!(copied.metric().namespace, id);
+    let copied_clone = copied.clone();
+    assert_eq!(copied_clone.namespace().id(), destination_id);
+    assert_eq!(copied_clone.metric().namespace, id);
+
+    drop(in_scope);
+    drop(copied_clone);
+    drop(copied);
+    drop(restored);
+    drop(decoded);
+    drop(index);
+    drop(destination);
+    crate::Namespace::close_by_id(destination_id).unwrap();
+    crate::Namespace::destroy(destination_id).unwrap();
+    ns.close().unwrap();
+    crate::Namespace::destroy(id).unwrap();
 }

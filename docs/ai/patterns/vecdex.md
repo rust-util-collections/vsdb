@@ -37,7 +37,7 @@ tested. Raw predicates receive the bytes produced by `K::encode_key`.
 `search_with_raw_filter` decodes only final hits. Check typed and raw filters
 on the same captured view, including after the writer changes the live index.
 
-**VD6 Schema** — persisted configuration (`[0x06]` `META_KEY`, bound into `VSTYPE04` via 8-byte Keccak256) includes dimension, scalar width, nominal `type_tag`, `HnswConfig`, and metric parameters. `VecDexDyn` selects runtime metrics via `VecDexDyn::new_with_metric`; keep `MetricKind` discriminants (`0 = L2, 1 = Cosine, 2 = InnerProduct`, pinned in `dyn_wire_tags_are_frozen`) frozen/append-only and reject unknown tags or trailing schema bytes.
+**VD6 Schema** — persisted configuration (`[0x06]` `META_KEY`, bound into `VSTYPE04` via 8-byte Keccak256) includes dimension, scalar width, nominal `type_tag`, `HnswConfig`, and metric parameters. `VecDexDyn` selects runtime metrics via `VecDexDyn::new_with_metric`; keep `MetricKind` discriminants (`0 = L2, 1 = Cosine, 2 = InnerProduct`, pinned in `dyn_wire_tags_are_frozen`) frozen/append-only and reject unknown tags or trailing schema bytes. Creation serializes the metric schema once in the target namespace and stores the 9-byte binding; `save_meta`, postcard serialization, `clone_in` and `Clone` reuse it without re-running the metric serializer. Restore deserializes the persisted metric parameters inside the store's owning namespace, and a cross-namespace `clone_in` preserves the source metric parameters.
 
 ## MMDB query boundary
 

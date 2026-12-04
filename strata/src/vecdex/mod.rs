@@ -29,6 +29,12 @@
 //!
 //! The serialized handle binds the map identity to its layout version and
 //! immutable schema digest. A saved handle remains valid as the graph grows.
+//! Creation serializes the metric schema once in the target namespace and
+//! stores the resulting 9-byte binding; handle serialization and cloning
+//! reuse that binding instead of consulting any ambient scope. Restoring
+//! deserializes the persisted metric metadata inside the handle's owning
+//! namespace, and a cross-namespace [`clone_in`](VecDex::clone_in) preserves
+//! the source metric parameters.
 //!
 //! # Quick start
 //!
@@ -637,6 +643,11 @@ where
     store: MapxRaw,
     config: HnswConfig,
     metric: D,
+    /// Immutable digest of the schema row written at creation: the layout
+    /// version plus the first eight bytes of its Keccak256 hash. Handle
+    /// serialization and cloning reuse it instead of re-serializing the
+    /// metric, which would depend on the ambient or owning namespace.
+    binding: [u8; 9],
     _p: PhantomData<(K, S)>,
 }
 
@@ -650,11 +661,12 @@ where
     where
         Ser: serde::Serializer,
     {
-        let schema = self.schema().map_err(serde::ser::Error::custom)?;
-        let extra = schema_binding(&schema);
+        // The binding is immutable and already describes the exact schema
+        // row stored under `META_KEY`, so serialization never has to run the
+        // metric serializer again (which may observe the ambient namespace).
         crate::common::serialize_prefix_handle::<Self, _>(
             &self.store,
-            &extra,
+            &self.binding,
             serializer,
         )
     }
@@ -766,18 +778,23 @@ where
             ef_search: config.ef_search,
             ..GraphState::default()
         };
-        let mut index = Self {
-            store: MapxRaw::new_in(ns),
-            config,
-            metric,
-            _p: PhantomData,
-        };
-        let schema = ns.scope(|| index.schema())?;
-        let mut batch = index.store.batch();
+        let mut store = MapxRaw::new_in(ns);
+        // The schema is serialized exactly once, inside the creation
+        // namespace, because a custom metric may create collections or read
+        // `Namespace::current()` while encoding its parameters.
+        let schema = ns.scope(|| Self::schema_bytes(&config, &metric))?;
+        let binding = schema_binding(&schema);
+        let mut batch = store.batch();
         batch.insert(META_KEY, schema);
         batch.insert(STATE_KEY, state.encode());
         batch.commit()?;
-        Ok(index)
+        Ok(Self {
+            store,
+            config,
+            metric,
+            binding,
+            _p: PhantomData,
+        })
     }
 
     /// Returns the configured metric and its parameters.
@@ -785,48 +802,69 @@ where
         self.metric.clone()
     }
 
-    fn schema(&self) -> Result<Vec<u8>> {
+    fn schema_bytes(config: &HnswConfig, metric: &D) -> Result<Vec<u8>> {
         let header = SchemaHeader {
             version: LAYOUT_VERSION,
             scalar: size_of::<S>() as u8,
             type_tag: crate::common::type_tag::<Self>(),
-            dim: self.config.dim as u32,
-            m: self.config.m,
-            m_max0: self.config.m_max0,
-            ef_construction: self.config.ef_construction,
-            ef_search: self.config.ef_search,
+            dim: config.dim as u32,
+            m: config.m,
+            m_max0: config.m_max0,
+            ef_construction: config.ef_construction,
+            ef_search: config.ef_search,
         };
-        Ok(postcard::to_allocvec(&(header, &self.metric))?)
+        Ok(postcard::to_allocvec(&(header, metric))?)
     }
 
-    fn hydrate(store: MapxRaw, binding: &[u8]) -> Result<Self> {
-        let (config, metric) = Self::validate_store(&store, binding)?;
+    #[cfg(test)]
+    fn schema(&self) -> Result<Vec<u8>> {
+        Self::schema_bytes(&self.config, &self.metric)
+    }
+
+    fn hydrate(store: MapxRaw, extra: &[u8]) -> Result<Self> {
+        let binding = extra
+            .try_into()
+            .map_err(|_| corrupt("invalid VecDex handle binding"))?;
+        let (config, metric) = Self::validate_store(&store, &binding)?;
         Ok(Self {
             store,
             config,
             metric,
+            binding,
             _p: PhantomData,
         })
     }
 
-    fn validate_store(store: &MapxRaw, binding: &[u8]) -> Result<(HnswConfig, D)> {
+    /// Reads the immutable schema row and verifies its digest against the
+    /// binding carried by the handle. The raw bytes are checked before any
+    /// decoding so a mismatched handle never interprets foreign metadata.
+    fn verified_schema(store: &MapxRaw, binding: &[u8; 9]) -> Result<Vec<u8>> {
         let schema = store
             .try_get_with(META_KEY, |raw| Ok(raw.to_vec()))?
             .ok_or_else(|| corrupt("missing VecDex schema"))?;
-        if binding != schema_binding(&schema) {
+        if binding != &schema_binding(&schema) {
             return Err(corrupt("VecDex schema binding mismatch"));
         }
-        let (header, parameters): (SchemaHeader, _) =
-            postcard::take_from_bytes(&schema)?;
+        Ok(schema)
+    }
+
+    /// Decodes the schema header and metric parameters. The caller selects
+    /// the namespace whose ambient scope the metric deserializer expects.
+    fn decode_schema(schema: &[u8]) -> Result<(SchemaHeader, D)> {
+        let (header, parameters): (SchemaHeader, _) = postcard::take_from_bytes(schema)?;
+        let (metric, tail) = postcard::take_from_bytes(parameters)?;
+        if !tail.is_empty() {
+            return Err(corrupt("trailing VecDex schema parameters"));
+        }
+        Ok((header, metric))
+    }
+
+    fn header_config(header: &SchemaHeader) -> Result<HnswConfig> {
         if header.version != LAYOUT_VERSION
             || header.scalar != size_of::<S>() as u8
             || header.type_tag != crate::common::type_tag::<Self>()
         {
             return Err(corrupt("VecDex schema type mismatch"));
-        }
-        let (metric, tail) = postcard::take_from_bytes(parameters)?;
-        if !tail.is_empty() {
-            return Err(corrupt("trailing VecDex schema parameters"));
         }
         let config = HnswConfig {
             dim: header.dim as usize,
@@ -836,8 +874,33 @@ where
             ef_search: header.ef_search,
         };
         config.validate()?;
+        Ok(config)
+    }
+
+    fn validate_store(store: &MapxRaw, binding: &[u8; 9]) -> Result<(HnswConfig, D)> {
+        let schema = Self::verified_schema(store, binding)?;
+        // A persisted metric that observes `Namespace::current()` while
+        // deserializing must see the restored handle's owning namespace,
+        // never the caller's ambient scope.
+        let (header, metric) =
+            store.namespace().scope(|| Self::decode_schema(&schema))?;
+        let config = Self::header_config(&header)?;
         GraphState::try_read(store)?;
         Ok((config, metric))
+    }
+
+    /// Validates a copied row set without decoding its metric parameters.
+    ///
+    /// `clone_in` preserves the source metric value, so only the immutable
+    /// digest and the layout/type header need verification. This also keeps
+    /// a cross-namespace copy serializable when the metric's deserializer
+    /// expects the source namespace, which the copy no longer occupies.
+    fn validate_copied_store(store: &MapxRaw, binding: &[u8; 9]) -> Result<HnswConfig> {
+        let schema = Self::verified_schema(store, binding)?;
+        let (header, _): (SchemaHeader, _) = postcard::take_from_bytes(&schema)?;
+        let config = Self::header_config(&header)?;
+        GraphState::try_read(store)?;
+        Ok(config)
     }
 
     fn state(&self) -> GraphState {
@@ -846,13 +909,13 @@ where
 
     /// Deep-copies the entire index, preserving its graph, into a fresh prefix.
     pub fn clone_in(&self, ns: &crate::Namespace) -> Result<Self> {
-        let binding = schema_binding(&self.schema()?);
         let mut store = self.store.clone_in(ns)?;
-        match Self::validate_store(&store, &binding) {
-            Ok((config, metric)) => Ok(Self {
+        match Self::validate_copied_store(&store, &self.binding) {
+            Ok(config) => Ok(Self {
                 store,
                 config,
-                metric,
+                metric: self.metric.clone(),
+                binding: self.binding,
                 _p: PhantomData,
             }),
             Err(err) => {
