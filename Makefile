@@ -14,12 +14,42 @@ lint:
 
 # Guard the test/bench recipes against deleting user or shared data again.
 check-make-isolation:
-	@for target in test bench; do \
-		if $(MAKE) -n "$$target" | grep -E '(~/\.vsdb|\$$(\{)?HOME(\})?/\.vsdb|/tmp/vsdb_testing|rm[[:space:]]+-[a-zA-Z]*r[a-zA-Z]*[[:space:]]+.*VSDB_BASE_DIR)'; then \
+	@set -f; for target in test bench; do \
+		out=$$($(MAKE) -f "$(firstword $(MAKEFILE_LIST))" -n "$$target") || { \
+			echo "make $$target dry-run failed" >&2; exit 1; \
+		}; \
+		if printf '%s\n' "$$out" | grep -Eq '(~/\.vsdb|/tmp/vsdb_testing|rm[[:space:]]+-[a-zA-Z]*r[a-zA-Z]*[[:space:]]+.*VSDB_BASE_DIR)'; then \
 			echo "make $$target must not delete user or shared data" >&2; exit 1; \
 		fi; \
-		$(MAKE) -n "$$target" | grep -q 'mktemp -d /tmp/vsdb-' || \
-			(echo "make $$target must use a per-invocation scratch base" >&2; exit 1); \
+		for bad in '$$HOME/.vsdb' '$${HOME}/.vsdb' '"$$HOME"/.vsdb' '"$${HOME}"/.vsdb'; do \
+			if printf '%s\n' "$$out" | grep -Fq -- "$$bad"; then \
+				echo "make $$target must not delete user or shared data" >&2; exit 1; \
+			fi; \
+		done; \
+		if [ -n "$$HOME" ] && printf '%s\n' "$$out" | grep -Fq -- "$$HOME/.vsdb"; then \
+			echo "make $$target must not delete user or shared data" >&2; exit 1; \
+		fi; \
+		templates=$$(printf '%s\n' "$$out" | grep -o 'mktemp -d [^[:space:];&|)]*' | sed 's/^mktemp -d //' || true); \
+		[ -n "$$templates" ] || { \
+			echo "make $$target must use a per-invocation /tmp/vsdb-*.XXXXXX scratch base" >&2; exit 1; \
+		}; \
+		for template in $$templates; do \
+			template=$${template#\"}; template=$${template%\"}; \
+			template=$${template#\'}; template=$${template%\'}; \
+			case "$$template" in \
+				/tmp/vsdb-*.XXXXXX) ;; \
+				*) echo "make $$target must use a per-invocation /tmp/vsdb-*.XXXXXX scratch base" >&2; exit 1;; \
+			esac; \
+		done; \
+		printf '%s\n' "$$out" | grep -Eq '(^|[;&][[:space:]]*)export[[:space:]]([^;&[:space:]]*[[:space:]])*VSDB_BASE_DIR=' || { \
+			echo "make $$target must export VSDB_BASE_DIR to Cargo" >&2; exit 1; \
+		}; \
+		printf '%s\n' "$$out" | grep -Eq '(^|[[:space:];&|(])VSDB_BASE_DIR="[$$](scratch|\{scratch\})/' || { \
+			echo "make $$target must bind VSDB_BASE_DIR to its scratch base" >&2; exit 1; \
+		}; \
+		if printf '%s\n' "$$out" | grep -Eq 'VSDB_BASE_DIR="[$$](scratch|\{scratch\})/([^"]*/)?\.\.([/"]|$$)'; then \
+			echo "make $$target must keep VSDB_BASE_DIR inside its scratch base" >&2; exit 1; \
+		fi; \
 	done
 
 test:
