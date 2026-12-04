@@ -331,16 +331,7 @@ impl DagMapRaw {
                     .expect("DAG child registration");
                 node
             }
-            None => {
-                let dag_id = crate::common::os_random_u64();
-                let mut node = Self {
-                    store: MapxRaw::new(),
-                    dag_id,
-                };
-                node.set_meta(NodeMeta::new(dag_id, State::Root))
-                    .expect("DAG root metadata");
-                node
-            }
+            None => Self::new_root(MapxRaw::new()),
         }
     }
     /// Creates a root in `ns`. With a parent, the child inherits the parent's
@@ -348,8 +339,15 @@ impl DagMapRaw {
     pub fn new_in(ns: &Namespace, parent: Option<&mut Self>) -> Self {
         match parent {
             Some(parent) => Self::new(Some(parent)),
-            None => ns.scope(|| Self::new(None)),
+            None => Self::new_root(MapxRaw::new_in(ns)),
         }
+    }
+    fn new_root(store: MapxRaw) -> Self {
+        let dag_id = crate::common::os_random_u64();
+        let mut node = Self { store, dag_id };
+        node.set_meta(NodeMeta::new(dag_id, State::Root))
+            .expect("DAG root metadata");
+        node
     }
     /// Owning namespace.
     pub fn namespace(&self) -> Namespace {

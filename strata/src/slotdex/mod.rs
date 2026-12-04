@@ -330,30 +330,9 @@ where
         tier_capacity: u32,
         swap_order: bool,
     ) -> Result<Self> {
-        ns.scope(|| Self::new(tier_capacity, swap_order))
-    }
-
-    /// The namespace this structure lives in.
-    pub fn namespace(&self) -> crate::common::Namespace {
-        self.store.namespace()
-    }
-
-    /// Creates an empty index. Each tier groups `tier_capacity` buckets from
-    /// the level below. Set `swap_order` to store slots in descending order
-    /// for predominantly newest-first queries.
-    ///
-    /// # Errors
-    ///
-    /// [`VsdbError::InvalidConfig`] if `tier_capacity < 2`, or
-    /// [`VsdbError::ReadOnly`] in read-only mode.
-    pub fn new(tier_capacity: u32, swap_order: bool) -> Result<Self> {
-        // Each level's floor_base is tier_capacity^level; growth only
-        // terminates when every new level strictly coarsens the previous
-        // one, which requires a capacity of at least 2.
         Self::check_capacity(tier_capacity)?;
         ensure_process_writable("slot index new")?;
-
-        let mut store = MapxRaw::new();
+        let mut store = MapxRaw::new_in(ns);
         let mut batch = store.batch();
         batch.insert(TOTAL_KEY, total_record(0, 0));
         batch.commit()?;
@@ -367,6 +346,30 @@ where
             slot_rows: 0,
             _p: PhantomData,
         })
+    }
+
+    /// The namespace this structure lives in.
+    pub fn namespace(&self) -> crate::common::Namespace {
+        self.store.namespace()
+    }
+
+    /// Creates an empty index. Each tier groups `tier_capacity` buckets from
+    /// the level below. Set `swap_order` to store slots in descending order
+    /// for predominantly newest-first queries.
+    ///
+    /// # Errors
+    ///
+    /// [`VsdbError::InvalidConfig`] if `tier_capacity < 2`,
+    /// [`VsdbError::ReadOnly`] in read-only mode, or the error from opening
+    /// the ambient namespace.
+    pub fn new(tier_capacity: u32, swap_order: bool) -> Result<Self> {
+        // Each level's floor_base is tier_capacity^level; growth only
+        // terminates when every new level strictly coarsens the previous
+        // one, which requires a capacity of at least 2.
+        Self::check_capacity(tier_capacity)?;
+        ensure_process_writable("slot index new")?;
+        let ns = crate::common::Namespace::try_current()?;
+        Self::new_in(&ns, tier_capacity, swap_order)
     }
 
     fn check_capacity(tier_capacity: u32) -> Result<()> {

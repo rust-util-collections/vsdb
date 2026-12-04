@@ -709,8 +709,16 @@ where
 {
     /// [`new`](Self::new) placed in `ns` — every internal component
     /// lands in the same namespace (a composite never spans namespaces).
+    ///
+    /// The metric's [`Default`] value is evaluated inside `ns`'s scope, so
+    /// a custom metric that consults [`Namespace::current`](crate::Namespace::current)
+    /// observes the requested namespace. The configuration and process
+    /// writability are checked before `Default` runs.
     pub fn new_in(ns: &crate::common::Namespace, config: HnswConfig) -> Result<Self> {
-        ns.scope(|| Self::new(config))
+        config.validate()?;
+        ensure_process_writable("vector index new")?;
+        let metric = ns.scope(D::default);
+        Self::new_with_metric_in(ns, metric, config)
     }
 
     /// The namespace this structure lives in.
@@ -725,31 +733,25 @@ where
     /// [`VsdbError::InvalidConfig`] unless `dim > 0`, `m >= 2`,
     /// `m_max0 >= m` (else base-layer nodes have no edges and become
     /// unreachable) and `ef_construction > 0` (else a layer search returns
-    /// no candidates). [`VsdbError::ReadOnly`] in read-only mode.
+    /// no candidates). [`VsdbError::ReadOnly`] in read-only mode, or the
+    /// error from opening the ambient namespace.
     pub fn new(config: HnswConfig) -> Result<Self> {
-        Self::new_with_metric(D::default(), config)
+        config.validate()?;
+        ensure_process_writable("vector index new")?;
+        let ns = crate::common::Namespace::try_current()?;
+        Self::new_in(&ns, config)
     }
 
     /// Creates an index with the supplied metric and its persisted parameters.
+    ///
+    /// # Errors
+    ///
+    /// Matches [`new`](Self::new).
     pub fn new_with_metric(metric: D, config: HnswConfig) -> Result<Self> {
         config.validate()?;
         ensure_process_writable("vector index new")?;
-        let state = GraphState {
-            ef_search: config.ef_search,
-            ..GraphState::default()
-        };
-        let mut index = Self {
-            store: MapxRaw::new(),
-            config,
-            metric,
-            _p: PhantomData,
-        };
-        let schema = index.schema()?;
-        let mut batch = index.store.batch();
-        batch.insert(META_KEY, schema);
-        batch.insert(STATE_KEY, state.encode());
-        batch.commit()?;
-        Ok(index)
+        let ns = crate::common::Namespace::try_current()?;
+        Self::new_with_metric_in(&ns, metric, config)
     }
 
     /// Creates an index in the specified namespace with a configured metric.
@@ -758,7 +760,24 @@ where
         metric: D,
         config: HnswConfig,
     ) -> Result<Self> {
-        ns.scope(|| Self::new_with_metric(metric, config))
+        config.validate()?;
+        ensure_process_writable("vector index new")?;
+        let state = GraphState {
+            ef_search: config.ef_search,
+            ..GraphState::default()
+        };
+        let mut index = Self {
+            store: MapxRaw::new_in(ns),
+            config,
+            metric,
+            _p: PhantomData,
+        };
+        let schema = ns.scope(|| index.schema())?;
+        let mut batch = index.store.batch();
+        batch.insert(META_KEY, schema);
+        batch.insert(STATE_KEY, state.encode());
+        batch.commit()?;
+        Ok(index)
     }
 
     /// Returns the configured metric and its parameters.

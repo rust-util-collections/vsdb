@@ -88,8 +88,11 @@ where
     T: ValueEnDe,
 {
     /// [`new`](Self::new) placed in `ns`.
+    ///
+    /// The initial value is encoded inside `ns`'s scope so a codec that
+    /// creates nested collections observes the requested placement.
     pub fn new_in(ns: &Namespace, v: T) -> Self {
-        ns.scope(|| Self::new(v))
+        ns.scope(|| Self::new_with_inner(MapxOrdRawKey::new_in(ns), v))
     }
 
     /// The namespace this value lives in.
@@ -134,9 +137,12 @@ where
 
     /// Creates a new `Orphan` with an initial value.
     pub fn new(v: T) -> Self {
-        let mut hdr = MapxOrdRawKey::new();
-        hdr.insert([], &v);
-        Self { inner: hdr }
+        Self::new_with_inner(MapxOrdRawKey::new(), v)
+    }
+
+    fn new_with_inner(mut inner: MapxOrdRawKey<T>, v: T) -> Self {
+        inner.insert([], &v);
+        Self { inner }
     }
 
     pub(crate) fn raw(&self) -> &MapxRaw {

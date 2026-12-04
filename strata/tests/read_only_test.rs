@@ -3,10 +3,17 @@
 #[path = "../../tools/dev/read_only.rs"]
 mod read_only;
 
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use vsdb::{
-    DagMapRawKey, HnswConfig, InstanceId, Mapx, MetricKind, MptCalc, OpenMode, Orphan,
-    SlotDex, VecDexDyn, VecDexL2, VerMap, VerMapWithProof, VsdbError, VsdbOptions,
+    DagMapRawKey, HnswConfig, InstanceId, Mapx, MapxRaw, MetricKind, MptCalc, Namespace,
+    OpenMode, Orphan, SlotDex, SlotDex64, VecDex, VecDexDyn, VecDexL2, VerMap,
+    VerMapWithProof, VsdbError, VsdbOptions,
+    vecdex::distance::{DistanceMetric, L2},
     vsdb_configure, vsdb_flush, vsdb_get_base_dir, vsdb_open_mode,
 };
 
@@ -27,6 +34,28 @@ impl vsdb::ValueEnDe for TaggedValue {
     fn decode_value(bytes: &[u8]) -> vsdb::Result<Self> {
         let (value, _tag): (u32, u32) = postcard::from_bytes(bytes)?;
         Ok(Self(value))
+    }
+}
+
+static NESTED_DEFAULT_CALLS: AtomicU64 = AtomicU64::new(0);
+
+// Default deliberately creates a collection. A read-only constructor must
+// reject the write capability before evaluating it, so this default never
+// runs and never panics through the infallible collection constructor.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+struct NestedDefaultMetric;
+
+impl Default for NestedDefaultMetric {
+    fn default() -> Self {
+        NESTED_DEFAULT_CALLS.fetch_add(1, Ordering::SeqCst);
+        let _nested = MapxRaw::new();
+        Self
+    }
+}
+
+impl DistanceMetric for NestedDefaultMetric {
+    fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
+        L2.distance(a, b)
     }
 }
 
@@ -243,4 +272,99 @@ fn invalid_composite_configs_do_not_freeze_base_dir() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+}
+
+#[test]
+fn namespace_only_universe_rejects_writes_before_opening_the_default_engine() {
+    let base = env::temp_dir().join(format!(
+        "vsdb_strata_namespace_only_read_only_{}",
+        rand::random::<u128>()
+    ));
+    read_only::run_helper(HELPER_BASE, "namespace_only_writer_helper", &base);
+    read_only::assert_read_only_unchanged(
+        HELPER_BASE,
+        "namespace_only_reader_helper",
+        &base,
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+#[ignore]
+fn namespace_only_writer_helper() {
+    let Some(base) = read_only::helper_base(HELPER_BASE) else {
+        return;
+    };
+    vsdb_configure(VsdbOptions::new(&base)).unwrap();
+    // Do not touch the default namespace: the saved universe must contain
+    // only this non-default engine, so the default engine header is absent.
+    let ns = Namespace::create().unwrap();
+    let ns_id = ns.id();
+    let mut map = MapxRaw::new_in(&ns);
+    map.insert(b"key", b"value");
+    let map_id = map.save_meta().unwrap();
+    let state = postcard::to_allocvec(&(ns_id, map_id)).unwrap();
+    fs::write(base.join("namespace-only-state"), state).unwrap();
+    drop(map);
+    ns.close().unwrap();
+    vsdb_flush();
+}
+
+#[test]
+#[ignore]
+fn namespace_only_reader_helper() {
+    let Some(base) = read_only::helper_base(HELPER_BASE) else {
+        return;
+    };
+    vsdb_configure(VsdbOptions::read_only(&base)).unwrap();
+    let state = fs::read(base.join("namespace-only-state")).unwrap();
+    let (ns_id, map_id): (u64, InstanceId) = postcard::from_bytes(&state).unwrap();
+    let ns = Namespace::open(ns_id).unwrap();
+    assert_eq!(
+        Some(b"value".to_vec()),
+        MapxRaw::from_meta(map_id).unwrap().get(b"key")
+    );
+
+    let config = HnswConfig {
+        dim: 4,
+        ..Default::default()
+    };
+    assert!(matches!(
+        SlotDex64::<u64>::new(64, false),
+        Err(VsdbError::ReadOnly {
+            operation: "slot index new"
+        })
+    ));
+    assert!(matches!(
+        VecDexL2::<u64>::new_with_metric(L2, config.clone()),
+        Err(VsdbError::ReadOnly {
+            operation: "vector index new"
+        })
+    ));
+    assert!(matches!(
+        VecDexL2::<u64>::new(config.clone()),
+        Err(VsdbError::ReadOnly {
+            operation: "vector index new"
+        })
+    ));
+
+    // The metric default creates a nested collection. The constructor must
+    // return ReadOnly before evaluating it, even though no ambient default
+    // engine exists in this universe.
+    NESTED_DEFAULT_CALLS.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        VecDex::<u64, NestedDefaultMetric>::new_in(&ns, config.clone()),
+        Err(VsdbError::ReadOnly {
+            operation: "vector index new"
+        })
+    ));
+    assert_eq!(NESTED_DEFAULT_CALLS.load(Ordering::SeqCst), 0);
+
+    // An invalid configuration is rejected before any metric default runs.
+    NESTED_DEFAULT_CALLS.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        VecDex::<u64, NestedDefaultMetric>::new_in(&ns, HnswConfig { dim: 0, ..config }),
+        Err(VsdbError::InvalidConfig { .. })
+    ));
+    assert_eq!(NESTED_DEFAULT_CALLS.load(Ordering::SeqCst), 0);
 }

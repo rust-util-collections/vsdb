@@ -1100,7 +1100,7 @@ impl PersistentBTree {
 
     /// Creates a new, empty persistent B+ tree.
     pub fn new_in(ns: &crate::common::Namespace) -> Self {
-        ns.scope(Self::new)
+        Self::new_with_nodes(MapxRaw::new_in(ns))
     }
 
     /// The namespace this tree lives in.
@@ -1109,7 +1109,10 @@ impl PersistentBTree {
     }
 
     pub fn new() -> Self {
-        let mut nodes = MapxRaw::new();
+        Self::new_with_nodes(MapxRaw::new())
+    }
+
+    fn new_with_nodes(mut nodes: MapxRaw) -> Self {
         let mut batch = nodes.batch();
         batch.insert(STANDALONE_ALLOCATOR, 1u64.to_le_bytes());
         batch

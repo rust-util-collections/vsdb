@@ -70,6 +70,10 @@ status.insert(b"/index", &200_u16);
 assert_eq!(status.get(b"/index"), Some(200));
 ```
 
+`Orphan::new_in(&ns, value)` places the value map in `ns` and encodes the
+initial value inside that namespace's scope, so a codec that creates nested
+collections keeps them in the same namespace.
+
 ## Basic collection read views
 
 Use `map.reader()` to share access while the original handle keeps writing.

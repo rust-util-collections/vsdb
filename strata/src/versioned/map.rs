@@ -534,7 +534,7 @@ where
     /// the map lands in the same namespace (a composite never spans
     /// namespaces).
     pub fn new_in(ns: &crate::common::Namespace) -> Self {
-        ns.scope(Self::new)
+        Self::new_with_main_store(MapxRaw::new_in(ns), "main")
     }
 
     /// Persists this instance's metadata to disk so that it can be
@@ -583,7 +583,11 @@ where
     /// and cannot be deleted until another branch is promoted via
     /// [`set_main_branch`](Self::set_main_branch).
     pub fn new_with_main(name: &str) -> Self {
-        let mut tree = PersistentBTree::version_store(MapxRaw::new(), 1);
+        Self::new_with_main_store(MapxRaw::new(), name)
+    }
+
+    fn new_with_main_store(store: MapxRaw, name: &str) -> Self {
+        let mut tree = PersistentBTree::version_store(store, 1);
         let hdr = Header::initial();
         let mut batch = tree.nodes.batch();
         batch.insert(HEADER, hdr.bytes());

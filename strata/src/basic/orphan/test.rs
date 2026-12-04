@@ -301,3 +301,112 @@ fn from_meta_checks_namespace_identity_and_trailing_bytes() {
         Err(crate::VsdbError::Decode { .. })
     ));
 }
+
+/// Serializes a nested map created under the ambient namespace and records
+/// that namespace, proving the initial-value encoder ran inside the scope.
+struct AmbientNestedMap {
+    seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl serde::Serialize for AmbientNestedMap {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use std::sync::atomic::Ordering;
+        use vsdb_core::MapxRaw;
+
+        let nested = MapxRaw::new();
+        self.seen.store(nested.namespace().id(), Ordering::SeqCst);
+        serde::Serialize::serialize(&nested, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for AmbientNestedMap {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use std::sync::{Arc, atomic::AtomicU64};
+        use vsdb_core::MapxRaw;
+
+        let _nested = MapxRaw::deserialize(deserializer)?;
+        Ok(Self {
+            seen: Arc::new(AtomicU64::new(u64::MAX)),
+        })
+    }
+}
+
+#[test]
+fn new_in_encodes_the_initial_value_inside_the_requested_namespace() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    let ns = Namespace::create().unwrap();
+    let id = ns.id();
+    let seen = Arc::new(AtomicU64::new(u64::MAX));
+    let value = Orphan::new_in(
+        &ns,
+        AmbientNestedMap {
+            seen: Arc::clone(&seen),
+        },
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), id);
+    assert_eq!(value.namespace().id(), id);
+    drop(value);
+    ns.close().unwrap();
+    Namespace::destroy(id).unwrap();
+}
+
+#[test]
+fn new_in_keeps_the_initial_value_encoder_namespace_during_tls_teardown() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct Finalizer {
+        ns: Namespace,
+        seen: Arc<AtomicU64>,
+    }
+    impl Drop for Finalizer {
+        fn drop(&mut self) {
+            let _ = Orphan::new_in(
+                &self.ns,
+                AmbientNestedMap {
+                    seen: Arc::clone(&self.seen),
+                },
+            );
+        }
+    }
+
+    thread_local! {
+        static FINALIZER: RefCell<Option<Finalizer>> = const { RefCell::new(None) };
+    }
+
+    let ns = Namespace::create().unwrap();
+    let id = ns.id();
+    let seen = Arc::new(AtomicU64::new(u64::MAX));
+    let child_ns = ns.clone();
+    let child_seen = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        // Register the finalizer before the ambient stack so teardown
+        // destroys the stack first and the finalizer runs without it.
+        FINALIZER.with(|slot| {
+            slot.replace(Some(Finalizer {
+                ns: child_ns,
+                seen: child_seen,
+            }));
+        });
+        let _ = Namespace::current();
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(seen.load(Ordering::SeqCst), id);
+    drop(ns);
+    Namespace::close_by_id(id).unwrap();
+    Namespace::destroy(id).unwrap();
+}

@@ -1672,3 +1672,99 @@ fn fallible_slotdex_operations_propagate_corrupt_rows_and_sst_errors() {
     crate::Namespace::close_by_id(ns_id).unwrap();
     crate::Namespace::destroy(ns_id).unwrap();
 }
+
+#[test]
+fn ambient_new_returns_error_when_default_namespace_lock_is_held() {
+    const CHILD_ROLE: &str = "VSDB_SLOTDEX_NEW_CHILD";
+    if std::env::var_os(CHILD_ROLE).is_some() {
+        let error = SlotDex::<u64, u64>::new(16, false).unwrap_err();
+        match error {
+            VsdbError::Io(source) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock)
+            }
+            other => panic!("expected WouldBlock Io error, got {other:?}"),
+        }
+        return;
+    }
+
+    let scratch =
+        std::env::temp_dir().join(format!("vsdb-slotdex-new-{}", random::<u128>()));
+    let base = scratch.join("base");
+    std::fs::create_dir_all(base.join("__SYSTEM__")).unwrap();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(base.join("__SYSTEM__/LOCK"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "slotdex::test::ambient_new_returns_error_when_default_namespace_lock_is_held",
+            "--nocapture",
+        ])
+        .env(CHILD_ROLE, "1")
+        .env("VSDB_BASE_DIR", &base)
+        .output()
+        .unwrap();
+    drop(lock);
+    assert!(
+        output.status.success(),
+        "child stdout:\n{}\nchild stderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn new_in_keeps_explicit_namespace_during_tls_teardown() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct Finalizer {
+        ns: crate::Namespace,
+        observed: Arc<AtomicU64>,
+    }
+    impl Drop for Finalizer {
+        fn drop(&mut self) {
+            let id = match SlotDex::<u64, u64>::new_in(&self.ns, 16, false) {
+                Ok(dex) => dex.namespace().id(),
+                Err(_) => u64::MAX,
+            };
+            self.observed.store(id, Ordering::SeqCst);
+        }
+    }
+
+    thread_local! {
+        static FINALIZER: std::cell::RefCell<Option<Finalizer>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    let ns = crate::Namespace::create().unwrap();
+    let ns_id = ns.id();
+    let observed = Arc::new(AtomicU64::new(u64::MAX));
+    let child_ns = ns.clone();
+    let child_observed = Arc::clone(&observed);
+    std::thread::spawn(move || {
+        // Register the finalizer before the scope stack so teardown
+        // destroys the stack first and the finalizer runs without it.
+        FINALIZER.with(|slot| {
+            slot.replace(Some(Finalizer {
+                ns: child_ns,
+                observed: child_observed,
+            }));
+        });
+        let _ = crate::Namespace::current();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(observed.load(Ordering::SeqCst), ns_id);
+    drop(ns);
+    crate::Namespace::close_by_id(ns_id).unwrap();
+    crate::Namespace::destroy(ns_id).unwrap();
+}

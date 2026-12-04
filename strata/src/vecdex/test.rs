@@ -3558,3 +3558,225 @@ pub(super) fn after_forward_lookup() {
 pub(super) fn set_after_forward_lookup(hook: Option<Box<dyn FnOnce()>>) {
     AFTER_FORWARD_LOOKUP.with(|slot| *slot.borrow_mut() = hook);
 }
+
+#[test]
+fn ambient_new_returns_error_when_default_namespace_lock_is_held() {
+    const CHILD_ROLE: &str = "VSDB_VECDEX_NEW_CHILD";
+    if std::env::var_os(CHILD_ROLE).is_some() {
+        let config = HnswConfig {
+            dim: 1,
+            ..Default::default()
+        };
+        let error = VecDexL2::<u64>::new(config.clone()).unwrap_err();
+        match error {
+            VsdbError::Io(source) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock)
+            }
+            other => panic!("expected WouldBlock Io error from new, got {other:?}"),
+        }
+        let error = VecDexL2::<u64>::new_with_metric(L2, config.clone()).unwrap_err();
+        match error {
+            VsdbError::Io(source) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock)
+            }
+            other => panic!(
+                "expected WouldBlock Io error from new_with_metric, got {other:?}"
+            ),
+        }
+        // A metric whose `Default` consults the ambient namespace must see
+        // the fallible open error, not panic before it.
+        let error = VecDex::<u64, NamespaceMetric>::new(config).unwrap_err();
+        match error {
+            VsdbError::Io(source) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::WouldBlock)
+            }
+            other => panic!(
+                "expected WouldBlock Io error from namespace-aware new, got {other:?}"
+            ),
+        }
+        return;
+    }
+
+    let scratch =
+        std::env::temp_dir().join(format!("vsdb-vecdex-new-{}", rand::random::<u128>()));
+    let base = scratch.join("base");
+    std::fs::create_dir_all(base.join("__SYSTEM__")).unwrap();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(base.join("__SYSTEM__/LOCK"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "vecdex::test::ambient_new_returns_error_when_default_namespace_lock_is_held",
+            "--nocapture",
+        ])
+        .env(CHILD_ROLE, "1")
+        .env("VSDB_BASE_DIR", &base)
+        .output()
+        .unwrap();
+    drop(lock);
+    assert!(
+        output.status.success(),
+        "child stdout:\n{}\nchild stderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::remove_dir_all(scratch).unwrap();
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+struct NamespaceMetric {
+    namespace: u64,
+}
+
+impl Default for NamespaceMetric {
+    fn default() -> Self {
+        Self {
+            namespace: crate::Namespace::current().id(),
+        }
+    }
+}
+
+impl DistanceMetric for NamespaceMetric {
+    fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
+        L2.distance(a, b)
+    }
+}
+
+#[test]
+fn new_in_evaluates_the_metric_default_inside_the_requested_namespace() {
+    let ns = crate::Namespace::create().unwrap();
+    let id = ns.id();
+    let config = HnswConfig {
+        dim: 1,
+        ..Default::default()
+    };
+    let index = VecDex::<u64, NamespaceMetric>::new_in(&ns, config.clone()).unwrap();
+    assert_eq!(index.namespace().id(), id);
+    assert_eq!(index.metric().namespace, id);
+
+    let saved = index.save_meta().unwrap();
+    drop(index);
+    let restored = VecDex::<u64, NamespaceMetric>::from_meta(saved).unwrap();
+    assert_eq!(restored.namespace().id(), id);
+    assert_eq!(restored.metric().namespace, id);
+
+    drop(restored);
+    ns.close().unwrap();
+    crate::Namespace::destroy(id).unwrap();
+}
+
+#[test]
+fn new_in_keeps_the_metric_default_namespace_during_tls_teardown() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct Finalizer {
+        ns: crate::Namespace,
+        observed: Arc<AtomicU64>,
+    }
+    impl Drop for Finalizer {
+        fn drop(&mut self) {
+            let config = HnswConfig {
+                dim: 1,
+                ..Default::default()
+            };
+            let observed = match VecDex::<u64, NamespaceMetric>::new_in(&self.ns, config)
+            {
+                Ok(index) => index.metric().namespace,
+                Err(_) => u64::MAX,
+            };
+            self.observed.store(observed, Ordering::SeqCst);
+        }
+    }
+
+    thread_local! {
+        static FINALIZER: std::cell::RefCell<Option<Finalizer>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    let ns = crate::Namespace::create().unwrap();
+    let id = ns.id();
+    let observed = Arc::new(AtomicU64::new(u64::MAX));
+    let child_ns = ns.clone();
+    let child_observed = Arc::clone(&observed);
+    std::thread::spawn(move || {
+        // Register the finalizer before the ambient stack so teardown
+        // destroys the stack first and the finalizer runs without it.
+        FINALIZER.with(|slot| {
+            slot.replace(Some(Finalizer {
+                ns: child_ns,
+                observed: child_observed,
+            }));
+        });
+        let _ = crate::Namespace::current();
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(observed.load(Ordering::SeqCst), id);
+    drop(ns);
+    crate::Namespace::close_by_id(id).unwrap();
+    crate::Namespace::destroy(id).unwrap();
+}
+
+#[test]
+fn new_in_keeps_explicit_namespace_during_tls_teardown() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct Finalizer {
+        ns: crate::Namespace,
+        observed: Arc<AtomicU64>,
+    }
+    impl Drop for Finalizer {
+        fn drop(&mut self) {
+            let config = HnswConfig {
+                dim: 1,
+                ..Default::default()
+            };
+            let id = match VecDexL2::<u64>::new_in(&self.ns, config) {
+                Ok(index) => index.namespace().id(),
+                Err(_) => u64::MAX,
+            };
+            self.observed.store(id, Ordering::SeqCst);
+        }
+    }
+
+    thread_local! {
+        static FINALIZER: std::cell::RefCell<Option<Finalizer>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    let ns = crate::Namespace::create().unwrap();
+    let ns_id = ns.id();
+    let observed = Arc::new(AtomicU64::new(u64::MAX));
+    let child_ns = ns.clone();
+    let child_observed = Arc::clone(&observed);
+    std::thread::spawn(move || {
+        // Register the finalizer before the scope stack so teardown
+        // destroys the stack first and the finalizer runs without it.
+        FINALIZER.with(|slot| {
+            slot.replace(Some(Finalizer {
+                ns: child_ns,
+                observed: child_observed,
+            }));
+        });
+        let _ = crate::Namespace::current();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(observed.load(Ordering::SeqCst), ns_id);
+    drop(ns);
+    crate::Namespace::close_by_id(ns_id).unwrap();
+    crate::Namespace::destroy(ns_id).unwrap();
+}
