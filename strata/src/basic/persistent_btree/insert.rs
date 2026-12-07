@@ -36,7 +36,7 @@ impl PersistentBTree {
             self.alloc(&Node::Leaf {
                 keys: vec![key.to_vec()],
                 values: vec![LeafVal::Bytes(value.to_vec())],
-            })
+            })?
         } else {
             match self.insert_rec(root, key, value)? {
                 InsertResult::Unchanged => root,
@@ -45,7 +45,7 @@ impl PersistentBTree {
                     self.alloc(&Node::Internal {
                         keys: vec![sep],
                         children: vec![left, right],
-                    })
+                    })?
                 }
             }
         })
@@ -76,15 +76,15 @@ impl PersistentBTree {
             Ok(i) if self.try_leaf_val_eq(&values[i], value)? => InsertResult::Unchanged,
             Ok(i) => {
                 values[i] = LeafVal::Bytes(value.to_vec());
-                InsertResult::Updated(self.alloc(&Node::Leaf { keys, values }))
+                InsertResult::Updated(self.alloc(&Node::Leaf { keys, values })?)
             }
             Err(i) => {
                 keys.insert(i, key.to_vec());
                 values.insert(i, LeafVal::Bytes(value.to_vec()));
                 if keys.len() <= MAX_KEYS {
-                    InsertResult::Updated(self.alloc(&Node::Leaf { keys, values }))
+                    InsertResult::Updated(self.alloc(&Node::Leaf { keys, values })?)
                 } else {
-                    self.split_leaf(keys, values)
+                    self.split_leaf(keys, values)?
                 }
             }
         })
@@ -94,19 +94,19 @@ impl PersistentBTree {
         &mut self,
         mut keys: Vec<Vec<u8>>,
         mut values: Vec<LeafVal>,
-    ) -> InsertResult {
+    ) -> Result<InsertResult> {
         let mid = keys.len() / 2;
         let rk = keys.split_off(mid);
         let rv = values.split_off(mid);
         let sep = rk[0].clone();
-        InsertResult::Split {
-            left: self.alloc(&Node::Leaf { keys, values }),
+        Ok(InsertResult::Split {
+            left: self.alloc(&Node::Leaf { keys, values })?,
             sep,
             right: self.alloc(&Node::Leaf {
                 keys: rk,
                 values: rv,
-            }),
-        }
+            })?,
+        })
     }
 
     fn insert_internal(
@@ -121,16 +121,18 @@ impl PersistentBTree {
             InsertResult::Unchanged => InsertResult::Unchanged,
             InsertResult::Updated(nc) => {
                 children[ci] = nc;
-                InsertResult::Updated(self.alloc(&Node::Internal { keys, children }))
+                InsertResult::Updated(self.alloc(&Node::Internal { keys, children })?)
             }
             InsertResult::Split { left, sep, right } => {
                 children[ci] = left;
                 keys.insert(ci, sep);
                 children.insert(ci + 1, right);
                 if keys.len() <= MAX_KEYS {
-                    InsertResult::Updated(self.alloc(&Node::Internal { keys, children }))
+                    InsertResult::Updated(
+                        self.alloc(&Node::Internal { keys, children })?,
+                    )
                 } else {
-                    self.split_internal(keys, children)
+                    self.split_internal(keys, children)?
                 }
             }
         })
@@ -140,18 +142,18 @@ impl PersistentBTree {
         &mut self,
         mut keys: Vec<Vec<u8>>,
         mut children: Vec<NodeId>,
-    ) -> InsertResult {
+    ) -> Result<InsertResult> {
         let mid = keys.len() / 2;
         let rk = keys.split_off(mid + 1);
         let sep = keys.pop().unwrap();
         let rc = children.split_off(mid + 1);
-        InsertResult::Split {
-            left: self.alloc(&Node::Internal { keys, children }),
+        Ok(InsertResult::Split {
+            left: self.alloc(&Node::Internal { keys, children })?,
             sep,
             right: self.alloc(&Node::Internal {
                 keys: rk,
                 children: rc,
-            }),
-        }
+            })?,
+        })
     }
 }

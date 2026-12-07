@@ -3,7 +3,10 @@
 use super::*;
 use crate::versioned::{
     BranchId, Commit, CommitId,
-    store::{BranchHead, COMMIT, HEAD, Header, RETIRED, STAGE, record_id, row},
+    store::{
+        BranchHead, COMMIT, HEAD, Header, REFS, REFS_CHUNK_END, RETIRED, RefDescriptor,
+        STAGE, record_id, ref_chunk_key, row,
+    },
 };
 use std::{borrow::Cow, collections::BTreeMap};
 use vsdb_core::basic::mapx_raw::{MapxRawBatch, MapxRawReadView};
@@ -509,19 +512,125 @@ impl PersistentBTree {
     }
 }
 
+/// Largest reference-checkpoint payload written as one `REFS` row. It leaves
+/// ample room for the 8-byte physical prefix and the five-byte chunk key
+/// inside the storage engine's point-entry limit; larger graphs use ordered
+/// chunks.
+pub(crate) const REFS_CHUNK_MAX: usize = 8 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static REFS_CHUNK_LIMIT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Overrides the chunk boundary for a focused multi-chunk fixture. Tests run
+/// on their own threads, and the writer and cold reopen stay on that thread.
+#[cfg(test)]
+pub(crate) fn set_refs_chunk_limit(limit: Option<usize>) {
+    REFS_CHUNK_LIMIT.with(|slot| slot.set(limit));
+}
+
+fn refs_chunk_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = REFS_CHUNK_LIMIT.with(std::cell::Cell::get) {
+        return limit.clamp(1, REFS_CHUNK_MAX);
+    }
+    REFS_CHUNK_MAX
+}
+
 impl PersistentBTree {
-    pub(crate) fn flush_refs(&mut self, key: &[u8], bytes: Vec<u8>) -> Result<()> {
-        let dead = self.runtime.refs.lock().drain_deferred();
+    /// Durably publishes the reference checkpoint. A small graph keeps the
+    /// single-row encoding; a larger one is split into ordered chunks with a
+    /// short descriptor at `REFS`. Chunk replacements, stale-chunk deletions
+    /// and deferred removals share one synchronous batch, so a reopen either
+    /// sees the whole checkpoint or rejects it and recounts.
+    pub(crate) fn flush_refs(&mut self, bytes: Vec<u8>) -> Result<()> {
         let mut batch = self.nodes.batch();
+        let limit = refs_chunk_limit();
+        if bytes.len() <= limit {
+            batch.insert(REFS, &bytes);
+            batch.delete_range(&ref_chunk_key(0), &REFS_CHUNK_END);
+        } else {
+            let overflow = || VsdbError::Corrupt {
+                detail: "version checkpoint chunk count overflow".into(),
+            };
+            let mut chunks = 0u32;
+            for (i, chunk) in bytes.chunks(limit).enumerate() {
+                let index = u32::try_from(i).map_err(|_| overflow())?;
+                batch.insert(ref_chunk_key(index), chunk);
+                chunks = index.checked_add(1).ok_or_else(overflow)?;
+            }
+            let descriptor = RefDescriptor {
+                chunks,
+                total_len: bytes.len() as u64,
+            };
+            batch.insert(REFS, descriptor.bytes());
+            batch.delete_range(&ref_chunk_key(chunks), &REFS_CHUNK_END);
+        }
+        // Drain only after every fallible step above can no longer return
+        // early: an uncommitted deferred row must stay queued, not be dropped.
+        let dead = self.runtime.refs.lock().drain_deferred();
         for key in &dead {
             batch.remove(key);
         }
-        batch.insert(key, bytes);
         if let Err(error) = batch.commit_sync() {
             self.runtime.refs.lock().restore_deferred(dead);
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Reads the full checkpoint bytes, reassembling ordered chunks. Returns
+    /// `None` when a chunk is missing, truncated or outside the declared
+    /// bounds, so the caller recounts instead of trusting a partial graph.
+    pub(crate) fn read_ref_checkpoint(&self) -> Result<Option<Vec<u8>>> {
+        // One committed view covers the descriptor and every chunk, so a
+        // concurrent flush cannot mix the two generations. A torn or damaged
+        // checkpoint reports `None` and the caller recounts.
+        let view = self.nodes.read_view();
+        let Some(raw) = view.try_get_with(REFS, |raw| Ok(raw.to_vec()))? else {
+            return Ok(None);
+        };
+        let Some(descriptor) = RefDescriptor::parse(&raw) else {
+            return Ok(Some(raw));
+        };
+        // Bound the descriptor before trusting it: every chunk is at most
+        // `REFS_CHUNK_MAX`, and the whole checkpoint must fit in memory as a
+        // `usize`.
+        let max_len = u64::from(descriptor.chunks).saturating_mul(REFS_CHUNK_MAX as u64);
+        if descriptor.total_len == 0 || descriptor.total_len > max_len {
+            return Ok(None);
+        }
+        let Ok(capacity) = usize::try_from(descriptor.total_len) else {
+            return Ok(None);
+        };
+        // The descriptor is unauthenticated, so never reserve its declared
+        // size up front: a corrupt 18-byte row can name petabytes and make a
+        // plain allocation abort. Grow only as real chunks arrive, stop at
+        // the declared size, and treat an allocation failure like any other
+        // inconsistent checkpoint.
+        let mut bytes = Vec::new();
+        for index in 0..descriptor.chunks {
+            let Some(chunk) =
+                view.try_get_with(ref_chunk_key(index), |raw| Ok(raw.to_vec()))?
+            else {
+                return Ok(None);
+            };
+            if chunk.len() > REFS_CHUNK_MAX
+                || chunk.len() > capacity.saturating_sub(bytes.len())
+            {
+                return Ok(None);
+            }
+            if bytes.try_reserve(chunk.len()).is_err() {
+                return Ok(None);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() as u64 != descriptor.total_len {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
     }
 }
 
