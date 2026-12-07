@@ -45,5 +45,17 @@ after a successful write, call `events.namespace().try_sync_wal()`.
 Serialize writers that share an index. If another handle has advanced the
 generation, a stale writer returns an error, including on `clear`. Restore a
 fresh handle before writing again. Readers through restored handles can run
-concurrently. Reopen checks the widths and slot encodings of tier rows.
+concurrently. Reopen validates every level-0 count row and every tier row
+from one committed view: a stored zero or a malformed width is reported as
+`VsdbError::Corrupt`, and a custom slot type's own decoding error is
+propagated unchanged. A new slot may start from an absent level-0 row and a
+new bucket from an absent tier row. An operation that reads a missing level-0
+count for a populated slot, or a missing tier bucket that this handle has not
+cached, reports `VsdbError::Corrupt` before publishing any row. A bucket a
+live handle has already cached is rewritten from that cache without
+re-reading its persisted row, so these checks cover rows loaded from the
+store, as they are on reopen. Inserting an already present entry and removing
+an absent entry remain successful no-ops that touch no row. All count, bucket
+and total arithmetic is checked before any row is published, so overflow or
+underflow leaves the persisted rows, generation and caches unchanged.
 `clone()` and `clone_in()` deep-copy the index to an independent prefix.
