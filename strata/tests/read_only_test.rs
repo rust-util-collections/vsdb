@@ -38,6 +38,41 @@ impl vsdb::ValueEnDe for TaggedValue {
 }
 
 static NESTED_DEFAULT_CALLS: AtomicU64 = AtomicU64::new(0);
+static DAG_KEY_CODEC_CALLS: AtomicU64 = AtomicU64::new(0);
+
+// A key whose fallible encoding observably fails. `DagMap::update` must
+// reject a read-only handle before this codec runs.
+#[derive(Clone, PartialEq, Eq)]
+struct ObservableKey(u64);
+
+impl vsdb::KeyEnDe for ObservableKey {
+    fn encode_key_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
+        postcard::to_io(&self.0, dst)?;
+        Ok(())
+    }
+
+    fn try_with_encoded_key<R>(
+        &self,
+        _f: impl FnOnce(&[u8]) -> vsdb::Result<R>,
+    ) -> vsdb::Result<R> {
+        DAG_KEY_CODEC_CALLS.fetch_add(1, Ordering::SeqCst);
+        Err(VsdbError::Other {
+            detail: "observable key encoding failure".into(),
+        })
+    }
+
+    fn decode_key(bytes: &[u8]) -> vsdb::Result<Self> {
+        Ok(Self(postcard::from_bytes(bytes)?))
+    }
+}
+
+fn dag_typed_calls() -> u64 {
+    DAG_KEY_CODEC_CALLS.load(Ordering::SeqCst)
+}
+
+fn reset_dag_typed_calls() {
+    DAG_KEY_CODEC_CALLS.store(0, Ordering::SeqCst);
+}
 
 // Default deliberately creates a collection. A read-only constructor must
 // reject the write capability before evaluating it, so this default never
@@ -84,6 +119,19 @@ fn read_only_writer_helper() {
     dag.insert(b"key", &TaggedValue(42));
     let dag_id = dag.save_meta().unwrap();
 
+    // A typed DagMap whose key codec fails. On a writable store the codec
+    // error is observable; on a read-only store the capability check must
+    // win before the codec or edit callback runs.
+    let mut dag_typed = vsdb::DagMap::<ObservableKey, TaggedValue>::new(None);
+    dag_typed.insert(&ObservableKey(1), &TaggedValue(7));
+    let dag_typed_id = dag_typed.save_meta().unwrap();
+    reset_dag_typed_calls();
+    assert!(matches!(
+        dag_typed.update(&ObservableKey(1), |_| panic!("edit callback must not run")),
+        Err(VsdbError::Other { .. })
+    ));
+    assert_eq!(dag_typed_calls(), 1);
+
     let mut versioned = VerMap::<u64, String>::new();
     let main = versioned.main_branch();
     versioned
@@ -105,9 +153,15 @@ fn read_only_writer_helper() {
         fs::remove_file(cache_path).unwrap();
     }
 
-    let state =
-        postcard::to_allocvec(&(map_id, orphan_id, dag_id, versioned_id, expected_root))
-            .unwrap();
+    let state = postcard::to_allocvec(&(
+        map_id,
+        orphan_id,
+        dag_id,
+        dag_typed_id,
+        versioned_id,
+        expected_root,
+    ))
+    .unwrap();
     fs::write(base.join("read-only-strata-state"), state).unwrap();
     vsdb_flush();
 }
@@ -122,7 +176,8 @@ fn read_only_reader_helper() {
     assert_eq!(OpenMode::ReadOnly, vsdb_open_mode());
 
     let state = fs::read(base.join("read-only-strata-state")).unwrap();
-    let (map_id, orphan_id, dag_id, versioned_id, expected_root): (
+    let (map_id, orphan_id, dag_id, dag_typed_id, versioned_id, expected_root): (
+        InstanceId,
         InstanceId,
         InstanceId,
         InstanceId,
@@ -168,6 +223,18 @@ fn read_only_reader_helper() {
         let guard = dag.get_mut(b"key").unwrap();
         assert_eq!(guard.0, 42);
     }
+
+    // The typed DagMap capability check wins before the key codec and the
+    // edit callback; the failing codec is never invoked.
+    let mut dag_typed =
+        vsdb::DagMap::<ObservableKey, TaggedValue>::from_meta(dag_typed_id).unwrap();
+    reset_dag_typed_calls();
+    assert!(matches!(
+        dag_typed.update(&ObservableKey(1), |_| panic!("edit callback must not run")),
+        Err(VsdbError::ReadOnly { .. })
+    ));
+    assert_eq!(dag_typed_calls(), 0);
+    assert_eq!(dag_typed.get(&ObservableKey(1)).map(|v| v.0), Some(7));
 
     // These constructors already return Result, so capability errors must
     // not fall through to the infallible raw collection's assertion.

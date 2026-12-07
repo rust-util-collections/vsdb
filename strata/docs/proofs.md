@@ -96,8 +96,10 @@ fn main() -> vsdb::Result<()> {
 working trees and retained history. The wrapper and inner map share an
 `InstanceId`. Call `save_meta()` on each handle type you plan to restore.
 The first type saved uses the primary metadata file and additional types
-use tagged files. The wrapper's type tag binds the trie backend, key type
-and value type. [VerMap branches and snapshots](versioned.md)
+use tagged files. Once a type has a tagged file, saving that type again
+rewrites the tagged file rather than the primary, so a repeated save repairs
+the file that restoring the type selects. The wrapper's type tag binds the
+trie backend, key type and value type. [VerMap branches and snapshots](versioned.md)
 
 ## Save and restore a checkpoint
 

@@ -152,6 +152,13 @@ ancestors, or `None` if there is none. `commit_distance(from, ancestor)`
 counts first-parent hops only. The merge is one hop from the main tip.
 The feature tip is its second parent.
 
+Both calls select one committed read view for their endpoint checks and every
+parent fetch. A concurrent rollback that deletes an endpoint after the view is
+chosen therefore cannot make a single walk mix generations: the retained view
+still resolves the deleted history, while a later call reports the endpoint
+missing. A malformed reachable row still panics with the documented history
+diagnostic.
+
 ## Storage layout
 
 | Key tag (hex) | Contents |
@@ -160,7 +167,8 @@ The feature tip is its second parent.
 | `01`, `02`, `03` | Branch head and working root (16 bytes), name by branch ID, reverse lookup by name |
 | `04` | Commit root, parents, timestamp and reference count |
 | `05`, `06` | Retired root markers and unpublished staged subtree markers |
-| `07` | Checksummed reference-count checkpoint |
+| `07` | Checksummed reference-count checkpoint, or a short chunk descriptor |
+| `08` | Ordered reference-checkpoint chunks for a large graph |
 | `10`, `12` | Slotted B+ tree pages and value blobs |
 
 A node ID combines a 62-bit serial and a two-bit class for internal pages,
@@ -168,6 +176,12 @@ inline leaves, leaves with blobs, or blobs. Pages hold up to 32 keys. Leaf
 values over 1 KiB of encoded data use separate blobs. A point lookup
 binary-searches borrowed keys inside each fetched page. Forward iteration
 retains the current leaf page and reads selected values.
+The exclusive 62-bit serial ceiling is enforced through the fallible write
+paths: an allocation that cannot obtain a serial returns an error and abandons
+the staged build instead of panicking. The infallible convenience wrappers
+still panic on that error. `commit` also verifies that the current head row is
+readable before it publishes a child, so a missing or malformed head is
+reported without moving the branch.
 
 ### Standalone tree roots
 
@@ -203,9 +217,14 @@ can leave a complete recoverable WAL record.
 Reopen validates the header, allocator ceilings, branches, reachable commit
 graph and root page headers. Writable `flush()` and consuming `close()`
 checkpoint reference counts with the map ID, header generation and a Keccak256
-digest. If the checkpoint matches and its reference graph validates, ordinary
-reopen can skip a full object walk. Reopen recounts references when the checkpoint
-is missing, stale or invalid, when staging or retirement markers exist, or when
+digest. A small graph keeps one `07` row. A larger checkpoint is split into
+bounded ordered `08` rows and a short tagged descriptor at `07`; the
+descriptor is deliberately shorter than the legacy digest suffix, so an older
+reader rejects it and recounts. Chunks, the descriptor and stale-chunk
+deletions publish in one synchronous batch. If the checkpoint matches and its
+reference graph validates, ordinary reopen can skip a full object walk.
+Reopen recounts references when the checkpoint is missing, stale, invalid,
+truncated or incomplete, when staging or retirement markers exist, or when
 writable recovery finds an unreachable commit. Writable recovery can repair
 derived metadata and remove unreachable objects. Read-only recovery validates
 in memory and returns `VsdbError::Corrupt` if the branch-name index requires

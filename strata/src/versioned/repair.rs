@@ -258,9 +258,7 @@ impl<K, V> VerMap<K, V> {
             || (writable && (removed_commits > 0 || self.tree.has_pending_sweep()))
         {
             None
-        } else if let Some(bytes) =
-            self.tree.nodes.try_get_with(REFS, |raw| Ok(raw.to_vec()))?
-        {
+        } else if let Some(bytes) = self.tree.read_ref_checkpoint()? {
             self.tree
                 .load_refs(&bytes, hdr.generation, hdr.next_id, &roots)
         } else {
@@ -320,6 +318,6 @@ impl<K, V> VerMap<K, V> {
         self.tree.ensure_healthy_refs()?;
         let hdr = Header::get(&self.tree.nodes)?;
         let bytes = self.tree.ref_checkpoint(hdr.generation)?;
-        self.tree.flush_refs(&REFS, bytes)
+        self.tree.flush_refs(bytes)
     }
 }

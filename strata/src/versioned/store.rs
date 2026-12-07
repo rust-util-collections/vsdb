@@ -2,15 +2,10 @@
 
 use super::{BranchId, Commit, CommitId, NO_COMMIT};
 use crate::{
-    InstanceId, Namespace, Result, VsdbError,
-    basic::persistent_btree::NodeId,
-    common::{load_meta_file, type_tag},
+    InstanceId, Namespace, Result, VsdbError, basic::persistent_btree::NodeId,
+    common::load_meta_file,
 };
-use std::{
-    collections::BTreeMap,
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, io::ErrorKind};
 use vsdb_core::MapxRaw;
 
 pub(super) const HEADER: [u8; 1] = [0];
@@ -20,7 +15,54 @@ pub(super) const BY_NAME: u8 = 3;
 pub(crate) const COMMIT: u8 = 4;
 pub(crate) const RETIRED: u8 = 5;
 pub(crate) const STAGE: u8 = 6;
-pub(super) const REFS: [u8; 1] = [7];
+pub(crate) const REFS: [u8; 1] = [7];
+
+/// First key byte of one ordered reference-checkpoint chunk.
+pub(crate) const REFS_CHUNK: u8 = 8;
+/// Exclusive end of the chunked-checkpoint key range.
+pub(crate) const REFS_CHUNK_END: [u8; 1] = [REFS_CHUNK + 1];
+
+/// One bounded row of a split reference checkpoint. Chunks are ordered by
+/// their big-endian index and concatenate back into the single-row bytes.
+pub(crate) fn ref_chunk_key(index: u32) -> [u8; 5] {
+    let mut key = [REFS_CHUNK; 5];
+    key[1..].copy_from_slice(&index.to_be_bytes());
+    key
+}
+
+/// Magic and layout of the short descriptor stored at `REFS` when a
+/// checkpoint is split. It is shorter than the legacy 32-byte digest, so an
+/// older reader rejects it and recounts instead of trusting a partial graph.
+pub(crate) const REFS_DESC_MAGIC: [u8; 5] = *b"VREF1";
+pub(crate) const REFS_DESC_LEN: usize = 5 + 1 + 4 + 8;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RefDescriptor {
+    pub(crate) chunks: u32,
+    pub(crate) total_len: u64,
+}
+
+impl RefDescriptor {
+    /// Parses a descriptor, returning `None` for the legacy single-row
+    /// encoding or any malformed descriptor.
+    pub(crate) fn parse(raw: &[u8]) -> Option<Self> {
+        if raw.len() != REFS_DESC_LEN || raw[..5] != REFS_DESC_MAGIC || raw[5] != 1 {
+            return None;
+        }
+        let chunks = u32::from_le_bytes(raw[6..10].try_into().ok()?);
+        let total_len = u64::from_le_bytes(raw[10..18].try_into().ok()?);
+        (chunks != 0).then_some(Self { chunks, total_len })
+    }
+
+    pub(crate) fn bytes(self) -> [u8; REFS_DESC_LEN] {
+        let mut raw = [0u8; REFS_DESC_LEN];
+        raw[..5].copy_from_slice(&REFS_DESC_MAGIC);
+        raw[5] = 1;
+        raw[6..10].copy_from_slice(&self.chunks.to_le_bytes());
+        raw[10..18].copy_from_slice(&self.total_len.to_le_bytes());
+        raw
+    }
+}
 
 pub(crate) fn row(tag: u8, id: u64) -> [u8; 9] {
     let mut key = [tag; 9];
@@ -43,9 +85,7 @@ pub(super) fn by_name(name: &str) -> Vec<u8> {
     key
 }
 
-pub(super) fn typed_meta_path<T>(primary: &Path) -> PathBuf {
-    primary.with_extension(format!("view-{:016x}", type_tag::<T>()))
-}
+pub(super) use crate::common::typed_meta_path;
 
 pub(crate) fn load_versioned_meta<T>(id: InstanceId) -> Result<Vec<u8>> {
     let ns = Namespace::open(id.ns.unwrap_or_default())?;
