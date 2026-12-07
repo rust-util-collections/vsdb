@@ -41,7 +41,7 @@ check-make-isolation:
 				*) echo "make $$target must use a per-invocation /tmp/vsdb-*.XXXXXX scratch base" >&2; exit 1;; \
 			esac; \
 		done; \
-		printf '%s\n' "$$out" | grep -Eq '(^|[;&][[:space:]]*)export[[:space:]]([^;&[:space:]]*[[:space:]])*VSDB_BASE_DIR=' || { \
+		printf '%s\n' "$$out" | grep -Eq '(^|[[:space:];&|(])export[[:space:]]([^;&[:space:]]*[[:space:]])*VSDB_BASE_DIR=' || { \
 			echo "make $$target must export VSDB_BASE_DIR to Cargo" >&2; exit 1; \
 		}; \
 		printf '%s\n' "$$out" | grep -Eq '(^|[[:space:];&|(])VSDB_BASE_DIR="[$$](scratch|\{scratch\})/' || { \
