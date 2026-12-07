@@ -6,6 +6,22 @@ Compiler requirements below are historical release notes. Current development
 uses the host's installed Rust toolchain, without a declared compatible version
 range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain).
 
+## [v19.0.8]
+
+Existing v19 stores open in place.
+
+### Added
+
+- Exported `vsdb_core::MAX_WRITE_ENTRY_SIZE` and documented prefix-inclusive key/entry limits and batch prefix-reservation semantics.
+
+### Fixed
+
+- `VerMap` now splits large reference-count checkpoints across ordered `08` chunk rows with a backward-compatible `07` descriptor, evaluates ancestry/distance from a single committed read view, validates commit head readability before moving a branch, and hardens saved-view metadata/sidecar repair.
+- `PersistentBTree` fallible insert, merge, persist, and remove paths now propagate node-serial allocation errors instead of panicking.
+- `SlotDex` now uses checked arithmetic for count, bucket, and total updates, validates persisted level-0 and tier rows on reopen and update with `VsdbError::Corrupt`, and preserves custom slot decoder errors on reopen.
+- `DagMap` now rejects mutating operations on read-only handles before prefix or batch publication.
+- Concurrent benchmarks isolate fixture setup/teardown outside measured windows and propagate worker thread panics, and `Makefile`'s `publish` target propagates `cargo publish` failures.
+
 ## [v19.0.7]
 
 Existing v19 stores open in place.
