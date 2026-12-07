@@ -4,6 +4,13 @@ all: fmt lint test
 
 export CARGO_NET_GIT_FETCH_WITH_CLI = true
 
+# MMDB keeps SST and WAL files open per instance. The parallel test and
+# benchmark suites can exceed the 256-descriptor default inherited from
+# launchd on macOS, so raise the limit for the recipe shell when the hard
+# limit permits it. 20000 stays below macOS's kern.maxfilesperproc (61440)
+# and far above the observed peak.
+FD_LIMIT ?= 20000
+
 # ---- Main targets ----
 
 lint:
@@ -53,7 +60,8 @@ check-make-isolation:
 	done
 
 test:
-	@scratch=$$(mktemp -d /tmp/vsdb-test.XXXXXX) || exit 1; \
+	@ulimit -n $(FD_LIMIT) 2>/dev/null || true; \
+	scratch=$$(mktemp -d /tmp/vsdb-test.XXXXXX) || exit 1; \
 	trap 'rm -rf "$$scratch"' EXIT; \
 	trap 'exit 130' INT; \
 	trap 'exit 143' TERM; \
@@ -64,7 +72,8 @@ test:
 	cargo test --workspace --doc
 
 bench:
-	@scratch=$$(mktemp -d /tmp/vsdb-bench.XXXXXX) || exit 1; \
+	@ulimit -n $(FD_LIMIT) 2>/dev/null || true; \
+	scratch=$$(mktemp -d /tmp/vsdb-bench.XXXXXX) || exit 1; \
 	trap 'rm -rf "$$scratch"' EXIT; \
 	trap 'exit 130' INT; \
 	trap 'exit 143' TERM; \
