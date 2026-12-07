@@ -4477,10 +4477,19 @@ fn assert_tree_owners(m: &VerMap<u32, u32>, leased_roots: &[u64]) {
 thread_local! {
     static BEFORE_READ_TRAVERSAL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_ANCESTRY_WALK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn before_read_traversal() {
     let hook = BEFORE_READ_TRAVERSAL.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+pub(super) fn before_ancestry_walk() {
+    let hook = BEFORE_ANCESTRY_WALK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -7655,4 +7664,643 @@ fn flush_with_pending_sweep_bypasses_matching_refs_checkpoint() {
     let reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
     assert!(!reopened.tree.nodes.contains_key(object_key(orphan_blob)));
     assert_eq!(reopened.get(main, &1).unwrap(), Some(vec![0xaa; 32]));
+}
+
+/// A parent fetch must stay on the snapshot selected for the endpoint
+/// checks. The rollback below deletes C2 and C3 while the reader waits
+/// between capturing its view and walking its parents. A view-per-read
+/// implementation would observe the deletion (or a torn pair of reads) and
+/// report a missing history instead of the retained distance of 2.
+#[test]
+fn ancestry_reads_use_one_committed_snapshot_across_a_concurrent_rollback() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    // Both ancestry entry points capture one view. Run each against its own
+    // store so a rollback can land between the view selection and the walk.
+    struct Fixture {
+        main: crate::BranchId,
+        c1: CommitId,
+        c3: CommitId,
+        reader: VerMap<u64, u64>,
+    }
+
+    fn fixture() -> Fixture {
+        let mut writer = VerMap::<u64, u64>::new();
+        let main = writer.main_branch();
+        writer.insert(main, &1, &10).unwrap();
+        let c1 = writer.commit(main).unwrap();
+        writer.insert(main, &1, &20).unwrap();
+        writer.commit(main).unwrap();
+        writer.insert(main, &1, &30).unwrap();
+        let c3 = writer.commit(main).unwrap();
+        let id = writer.save_meta().unwrap();
+        let reader = VerMap::<u64, u64>::from_meta(id).unwrap();
+        // The writer is dropped after its metadata is saved; a second
+        // restored handle owns the rollback below.
+        Fixture {
+            main,
+            c1,
+            c3,
+            reader,
+        }
+    }
+
+    // Drive a rollback to C1 while the hook runs after the ancestry view has
+    // been captured. The hook returns only once the rollback is durable, so
+    // a fresh read can no longer resolve C3 or its intermediate parent C2.
+    fn roll_back_during<T>(
+        f: &mut Fixture,
+        walk: impl FnOnce(&VerMap<u64, u64>) -> Option<T>,
+    ) -> Option<T> {
+        let id = f.reader.instance_id();
+        let (rollback_go, rollback_start) = mpsc::sync_channel(0);
+        let (rollback_done_tx, rollback_done) = mpsc::sync_channel(0);
+        let mut writer = VerMap::<u64, u64>::from_meta(id).unwrap();
+        let (main, c1) = (f.main, f.c1);
+        let rollback = thread::spawn(move || {
+            rollback_start
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            writer.rollback_to(main, c1).unwrap();
+            rollback_done_tx.send(()).unwrap();
+        });
+        BEFORE_ANCESTRY_WALK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                rollback_go.send(()).unwrap();
+                rollback_done.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+        });
+        let retained = walk(&f.reader);
+        rollback.join().unwrap();
+        // A fresh capture no longer sees the deleted endpoint or its parent.
+        assert_eq!(f.reader.commit_distance(f.c3, f.c1), None);
+        assert_eq!(f.reader.fork_point(f.c3, f.c1), None);
+        retained
+    }
+
+    let mut distance = fixture();
+    let (c1, c3) = (distance.c1, distance.c3);
+    let retained =
+        roll_back_during(&mut distance, |reader| reader.commit_distance(c3, c1));
+    assert_eq!(
+        retained.expect("retained view must walk through the deleted parent"),
+        2
+    );
+
+    let mut fork = fixture();
+    let (c1, c3) = (fork.c1, fork.c3);
+    let retained = roll_back_during(&mut fork, |reader| reader.fork_point(c3, c1));
+    assert_eq!(
+        retained.expect("retained view must still resolve the fork point"),
+        c1
+    );
+}
+
+/// A corrupt parent row reached through the retained snapshot still panics
+/// with the documented history diagnostic instead of being treated as an
+/// absent (and therefore unmergeable) commit.
+#[test]
+fn ancestry_walk_surfaces_a_damaged_retained_parent() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    }
+    fn assert_corruption_panic<T: std::fmt::Debug>(
+        outcome: std::result::Result<Option<T>, Box<dyn std::any::Any + Send>>,
+        what: &str,
+    ) {
+        let text = panic_text(outcome.expect_err(what));
+        assert!(
+            text.contains("read failed") && text.to_lowercase().contains("corrupt"),
+            "{what}: unexpected panic message: {text}"
+        );
+    }
+
+    let mut map = VerMap::<u64, u64>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &10).unwrap();
+    let c1 = map.commit(main).unwrap();
+    map.insert(main, &1, &20).unwrap();
+    let c2 = map.commit(main).unwrap();
+
+    // Capture a view whose C1 row is malformed. The row is damaged after the
+    // handle is open, so ordinary recovery never runs against it.
+    let c1_row = map.tree.nodes.get(row(COMMIT, c1.raw())).unwrap();
+    map.tree.nodes.insert(row(COMMIT, c1.raw()), vec![0xff; 5]);
+    assert_corruption_panic(
+        catch_unwind(AssertUnwindSafe(|| map.commit_distance(c2, c1))),
+        "damaged endpoint distance",
+    );
+    assert_corruption_panic(
+        catch_unwind(AssertUnwindSafe(|| map.fork_point(c2, c1))),
+        "damaged endpoint fork",
+    );
+
+    // Restore C1 and add C3 so the endpoints stay intact while the
+    // intermediate parent C2 is damaged. Both walks must read C2 through the
+    // checked history path and panic there, not shortcut at an endpoint.
+    map.tree.nodes.insert(row(COMMIT, c1.raw()), c1_row);
+    map.insert(main, &1, &30).unwrap();
+    let c3 = map.commit(main).unwrap();
+    map.tree.nodes.insert(row(COMMIT, c2.raw()), vec![0xff; 5]);
+    assert_corruption_panic(
+        catch_unwind(AssertUnwindSafe(|| map.commit_distance(c3, c1))),
+        "damaged walked parent distance",
+    );
+    assert_corruption_panic(
+        catch_unwind(AssertUnwindSafe(|| map.fork_point(c3, c1))),
+        "damaged walked parent fork",
+    );
+}
+
+/// A commit must not publish a child of a head commit that is no longer
+/// present. Rejecting before publication keeps the branch, header,
+/// allocator and untouched rows exactly as they were.
+#[test]
+fn commit_rejects_a_missing_head_commit_before_publishing_its_child() {
+    let mut map = VerMap::<u32, u32>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &10).unwrap();
+    let c1 = map.commit(main).unwrap();
+    map.insert(main, &2, &20).unwrap();
+    // An independent commit row on a side branch must survive untouched.
+    let side = map.create_branch("side", main).unwrap();
+    map.insert(side, &3, &30).unwrap();
+    let side_commit = map.commit(side).unwrap();
+    let side_row = map.tree.nodes.get(row(COMMIT, side_commit.raw())).unwrap();
+    let dirty = map.get_branch(main).unwrap().dirty_root;
+    let hdr_before = Header::get(&map.tree.nodes).unwrap();
+    let c1_row = map.tree.nodes.get(row(COMMIT, c1.raw())).unwrap();
+
+    map.tree.nodes.remove(row(COMMIT, c1.raw()));
+    assert!(matches!(map.commit(main), Err(VsdbError::Corrupt { .. })));
+
+    let hdr_after = Header::get(&map.tree.nodes).unwrap();
+    assert_eq!(hdr_after.next_commit, hdr_before.next_commit);
+    assert_eq!(hdr_after.next_id, hdr_before.next_id);
+    assert_eq!(hdr_after.next_branch, hdr_before.next_branch);
+    assert_eq!(hdr_after.main_branch, hdr_before.main_branch);
+    assert_eq!(hdr_after.generation, hdr_before.generation);
+    let head_after = map.get_branch(main).unwrap();
+    assert_eq!(head_after.head, c1);
+    assert_eq!(head_after.dirty_root, dirty);
+    assert!(
+        map.tree
+            .nodes
+            .get(row(COMMIT, hdr_before.next_commit))
+            .is_none(),
+        "no child commit row may be published"
+    );
+    assert_eq!(
+        map.tree.nodes.get(row(COMMIT, side_commit.raw())).unwrap(),
+        side_row,
+        "an independent surviving commit row must be preserved"
+    );
+
+    // The dirty working root and its rows survive the rejected commit.
+    map.tree.nodes.insert(row(COMMIT, c1.raw()), c1_row);
+    assert_eq!(map.get(main, &1).unwrap(), Some(10));
+    assert_eq!(map.get(main, &2).unwrap(), Some(20));
+}
+
+/// Object-ID exhaustion must surface as an error from fallible writes instead
+/// of panicking deep inside page encoding. Both failure points leave the
+/// published tree and header untouched.
+#[test]
+fn fallible_write_reports_object_id_exhaustion_before_publishing() {
+    use crate::basic::persistent_btree::{BLOB, LEAF, object_key};
+
+    // A persisted header at the exclusive ceiling cannot allocate a leaf.
+    let mut map = VerMap::<u32, Vec<u8>>::new();
+    let main = map.main_branch();
+    let id = map.save_meta().unwrap();
+    let mut hdr = Header::get(&map.tree.nodes).unwrap();
+    hdr.next_id = LEAF;
+    map.tree.nodes.insert(super::store::HEADER, hdr.bytes());
+    drop(map);
+
+    let mut map = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    let head_before = map.get_branch(main).unwrap();
+    let hdr_before = Header::get(&map.tree.nodes).unwrap();
+    assert!(matches!(
+        map.insert(main, &1, &vec![0xaa; 8]),
+        Err(VsdbError::Other { .. })
+    ));
+    assert_eq!(map.get_branch(main).unwrap(), head_before);
+    assert_eq!(
+        Header::get(&map.tree.nodes).unwrap().bytes(),
+        hdr_before.bytes()
+    );
+    assert!(!map.tree.nodes.contains_key(object_key(LEAF)));
+    assert!(map.get(main, &1).unwrap().is_none());
+
+    // At ceiling - 1 a large value consumes the last serial for its blob,
+    // so the subsequent page allocation is the one that reports exhaustion.
+    let mut map = VerMap::<u32, Vec<u8>>::new();
+    let main = map.main_branch();
+    let id = map.save_meta().unwrap();
+    let mut hdr = Header::get(&map.tree.nodes).unwrap();
+    hdr.next_id = LEAF - 1;
+    map.tree.nodes.insert(super::store::HEADER, hdr.bytes());
+    drop(map);
+
+    let mut map = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    let head_before = map.get_branch(main).unwrap();
+    let hdr_before = Header::get(&map.tree.nodes).unwrap();
+    assert!(matches!(
+        map.insert(main, &1, &vec![0xbb; 4096]),
+        Err(VsdbError::Other { .. })
+    ));
+    assert_eq!(map.get_branch(main).unwrap(), head_before);
+    assert_eq!(
+        Header::get(&map.tree.nodes).unwrap().bytes(),
+        hdr_before.bytes()
+    );
+    assert!(!map.tree.nodes.contains_key(object_key(BLOB | (LEAF - 1))));
+    assert!(map.get(main, &1).unwrap().is_none());
+    assert_eq!(map.records(0x10).count(), 0);
+    assert_eq!(map.records(0x12).count(), 0);
+
+    // The failed allocation is not durable state: a cold reopen still sees
+    // the ceiling and the empty working tree.
+    map.close().unwrap();
+    let mut reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert_eq!(Header::get(&reopened.tree.nodes).unwrap().next_id, LEAF - 1);
+    assert!(reopened.get(main, &1).unwrap().is_none());
+    assert!(matches!(
+        reopened.insert(main, &1, &vec![0xcc; 4096]),
+        Err(VsdbError::Other { .. })
+    ));
+
+    // Exhaustion must also leave an existing committed history intact: the
+    // committed root, its reachable objects and the branch head survive a
+    // rejected write, and a full recount still accounts for them.
+    let mut map = VerMap::<u32, Vec<u8>>::new();
+    let main = map.main_branch();
+    map.insert(main, &9, &vec![9u8; 64]).unwrap();
+    let committed = map.commit(main).unwrap();
+    let id = map.save_meta().unwrap();
+    let mut hdr = Header::get(&map.tree.nodes).unwrap();
+    hdr.next_id = LEAF;
+    map.tree.nodes.insert(super::store::HEADER, hdr.bytes());
+    drop(map);
+
+    let mut map = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    let head_before = map.get_branch(main).unwrap();
+    let hdr_before = Header::get(&map.tree.nodes).unwrap();
+    assert!(matches!(
+        map.insert(main, &10, &vec![0xdd; 8]),
+        Err(VsdbError::Other { .. })
+    ));
+    assert_eq!(map.get_branch(main).unwrap(), head_before);
+    assert_eq!(
+        Header::get(&map.tree.nodes).unwrap().bytes(),
+        hdr_before.bytes()
+    );
+    assert!(map.get_commit(committed).is_some());
+    assert_eq!(map.get(main, &9).unwrap(), Some(vec![9u8; 64]));
+    assert!(map.get(main, &10).unwrap().is_none());
+    let stats = map.verify_and_gc().unwrap();
+    assert!(stats.live_objects >= 1);
+    assert_eq!(map.get(main, &9).unwrap(), Some(vec![9u8; 64]));
+    assert!(map.get(main, &10).unwrap().is_none());
+
+    // The committed history and the allocator ceiling also survive the
+    // rejected write across a consuming close and cold reopen.
+    map.close().unwrap();
+    let mut reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert_eq!(Header::get(&reopened.tree.nodes).unwrap().next_id, LEAF);
+    assert!(reopened.get_commit(committed).is_some());
+    assert_eq!(reopened.get(main, &9).unwrap(), Some(vec![9u8; 64]));
+    assert!(reopened.get(main, &10).unwrap().is_none());
+    let stats = reopened.verify_and_gc().unwrap();
+    assert!(stats.live_objects >= 1);
+}
+
+/// Exercise chunk loading and recovery after the writing engine has exited.
+#[test]
+fn chunked_reference_checkpoint_survives_process_restart() {
+    use crate::basic::persistent_btree::{BLOB, object_key, set_refs_chunk_limit};
+    use crate::versioned::store::{REFS_CHUNK, ref_chunk_key};
+    use std::{env, fs, path::PathBuf, process::Command};
+
+    const PROBE: &str = "VSDB_CHUNK_RESTART_TEST";
+    if let Some(mode) = env::var_os(PROBE) {
+        let root = PathBuf::from(env::var_os("VSDB_BASE_DIR").unwrap());
+        crate::vsdb_configure(crate::VsdbOptions::new(&root)).unwrap();
+        let token = root.join("token");
+        match mode.to_str() {
+            Some("write") | Some("damage") => {
+                set_refs_chunk_limit(Some(64));
+                let mut map = VerMap::<u32, Vec<u8>>::new();
+                let main = map.main_branch();
+                map.bulk_load(main, (0..8u32).map(|i| (i, vec![i as u8; 2048])))
+                    .unwrap();
+                map.commit(main).unwrap();
+                map.flush().unwrap();
+                assert!(map.records(REFS_CHUNK).count() >= 2);
+                let mut hdr = Header::get(&map.tree.nodes).unwrap();
+                let orphan = object_key(BLOB | hdr.next_id);
+                hdr.next_id += 1;
+                let damaged = (mode == "damage")
+                    .then(|| map.tree.nodes.get(ref_chunk_key(1)).unwrap());
+                let mut batch = map.tree.nodes.batch();
+                batch.insert(HEADER, hdr.bytes());
+                batch.insert(orphan, vec![0xdeu8; 64]);
+                if let Some(chunk) = damaged {
+                    batch.insert(ref_chunk_key(1), &chunk[..chunk.len() / 2]);
+                }
+                batch.commit_sync().unwrap();
+                fs::write(token, map.save_meta().unwrap().to_string()).unwrap();
+                drop(map);
+            }
+            Some("read-intact") | Some("read-damaged") => {
+                let id: crate::InstanceId =
+                    fs::read_to_string(token).unwrap().parse().unwrap();
+                let mut map = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+                let hdr = Header::get(&map.tree.nodes).unwrap();
+                let orphan = object_key(BLOB | (hdr.next_id - 1));
+                assert_eq!(
+                    map.tree.nodes.contains_key(orphan),
+                    mode == "read-intact",
+                    "intact chunks must load directly; damaged chunks must recount"
+                );
+                let main = map.main_branch();
+                assert_eq!(map.get(main, &3).unwrap(), Some(vec![3; 2048]));
+                assert!(map.verify_and_gc().unwrap().live_objects >= 9);
+                assert!(!map.tree.nodes.contains_key(orphan));
+                assert_eq!(map.get(main, &7).unwrap(), Some(vec![7; 2048]));
+            }
+            other => panic!("unexpected probe mode {other:?}"),
+        }
+        return;
+    }
+
+    for (write, read) in [("write", "read-intact"), ("damage", "read-damaged")] {
+        let root = env::temp_dir()
+            .join(format!("vsdb-chunk-restart-{}", rand::random::<u128>()));
+        for mode in [write, read] {
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "versioned::test::chunked_reference_checkpoint_survives_process_restart",
+                ])
+                .env(PROBE, mode)
+                .env("VSDB_BASE_DIR", &root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode} child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Large reference checkpoints are split into bounded rows. A cold reopen
+/// that accepts the chunks must not recount (which would sweep an unanchored
+/// orphan); a truncated chunk must force the recount that does sweep it.
+#[test]
+fn chunked_reference_checkpoint_round_trips_and_recounts_damaged_chunks() {
+    use crate::basic::persistent_btree::{
+        BLOB, REFS_CHUNK_MAX, object_key, set_refs_chunk_limit,
+    };
+    use crate::versioned::store::{
+        REFS, REFS_CHUNK, REFS_DESC_LEN, RefDescriptor, ref_chunk_key,
+    };
+    use vsdb_core::{MAX_WRITE_ENTRY_SIZE, common::PREFIX_SIZE};
+
+    // Compile-time bounds: a chunk row (physical prefix + five-byte user key
+    // + REFS_CHUNK_MAX payload) must fit one engine point entry, and the
+    // short descriptor must stay below the legacy 32-byte digest suffix an
+    // older reader expects (so that reader rejects it and recounts).
+    const _: () = assert!(PREFIX_SIZE + 5 + REFS_CHUNK_MAX <= MAX_WRITE_ENTRY_SIZE);
+    const _: () = assert!(REFS_DESC_LEN < 32);
+    assert_eq!(ref_chunk_key(0).len(), 5);
+
+    const LIMIT: usize = 64;
+
+    // Build a multi-chunk checkpoint, then plant an unanchored orphan blob
+    // below the header ceiling without changing the checkpoint generation.
+    fn plant(
+        limit: usize,
+    ) -> (VerMap<u32, Vec<u8>>, crate::common::InstanceId, [u8; 9]) {
+        set_refs_chunk_limit(Some(limit));
+        let mut map = VerMap::<u32, Vec<u8>>::new();
+        let main = map.main_branch();
+        map.bulk_load(main, (0..8u32).map(|i| (i, vec![i as u8; 2048])))
+            .unwrap();
+        map.commit(main).unwrap();
+        map.flush().unwrap();
+
+        let hdr = Header::get(&map.tree.nodes).unwrap();
+        let orphan_id = hdr.next_id;
+        let orphan_key = object_key(BLOB | orphan_id);
+        let mut bumped = hdr;
+        bumped.next_id = orphan_id + 1;
+        let mut batch = map.tree.nodes.batch();
+        batch.insert(HEADER, bumped.bytes());
+        batch.insert(orphan_key, vec![0xdeu8; 64]);
+        batch.commit_sync().unwrap();
+        let id = map.save_meta().unwrap();
+        (map, id, orphan_key)
+    }
+
+    // Intact chunks: the cold reopen loads the checkpoint directly and the
+    // orphan survives until an explicit GC.
+    let (mut map, id, orphan_key) = plant(LIMIT);
+    let chunks_before = map.records(REFS_CHUNK).count();
+    assert!(chunks_before >= 2, "fixture must emit multiple chunks");
+    let descriptor = map.tree.nodes.get(REFS).unwrap();
+    assert!(RefDescriptor::parse(&descriptor).is_some());
+    assert!(descriptor.len() < 32);
+    // The unchanged single-row reader is what earlier releases ship. It
+    // requires a 32-byte digest suffix, so it must reject the short
+    // descriptor and recount instead of trusting a partial graph.
+    let hdr = Header::get(&map.tree.nodes).unwrap();
+    assert!(
+        map.tree
+            .load_refs(&descriptor, hdr.generation, hdr.next_id, &[])
+            .is_none(),
+        "the legacy single-row reader must reject the chunk descriptor"
+    );
+    drop(map);
+
+    let mut reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert!(
+        reopened.tree.nodes.contains_key(orphan_key),
+        "intact chunked checkpoint must load directly instead of recounting"
+    );
+    assert_eq!(
+        reopened.get(reopened.main_branch(), &3).unwrap(),
+        Some(vec![3; 2048])
+    );
+    let stats = reopened.verify_and_gc().unwrap();
+    assert!(stats.live_objects >= 9);
+    assert!(!reopened.tree.nodes.contains_key(orphan_key));
+    assert_eq!(
+        reopened.get(reopened.main_branch(), &7).unwrap(),
+        Some(vec![7; 2048])
+    );
+
+    // Repeated flush and shrink: rolling back to the one-key commit removes
+    // the larger tree, so the replacement checkpoint needs fewer chunks and
+    // the stale higher-index rows are deleted.
+    set_refs_chunk_limit(Some(LIMIT));
+    let mut shrinking = VerMap::<u32, Vec<u8>>::new();
+    let main = shrinking.main_branch();
+    shrinking.insert(main, &0u32, &vec![0u8; 2048]).unwrap();
+    let base = shrinking.commit(main).unwrap();
+    shrinking
+        .bulk_load(main, (1..8u32).map(|i| (i, vec![i as u8; 2048])))
+        .unwrap();
+    shrinking.commit(main).unwrap();
+    shrinking.flush().unwrap();
+    let id = shrinking.save_meta().unwrap();
+    let chunks_before = shrinking.records(REFS_CHUNK).count();
+    assert!(chunks_before >= 2, "fixture must emit multiple chunks");
+
+    shrinking.rollback_to(main, base).unwrap();
+    shrinking.flush().unwrap();
+    let chunks_after = shrinking.records(REFS_CHUNK).count();
+    assert!(
+        chunks_after < chunks_before,
+        "a smaller graph must replace the chunk set instead of extending it"
+    );
+    let shrunk = RefDescriptor::parse(&shrinking.tree.nodes.get(REFS).unwrap()).unwrap();
+    assert_eq!(
+        chunks_after, shrunk.chunks as usize,
+        "stale higher-index chunk rows must be deleted"
+    );
+    shrinking.close().unwrap();
+    let mut reloaded = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert_eq!(reloaded.get(main, &0).unwrap(), Some(vec![0; 2048]));
+    assert!(reloaded.get(main, &5).unwrap().is_none());
+
+    // Raising the chunk limit shrinks the same checkpoint back to the legacy
+    // single row and deletes every chunk.
+    set_refs_chunk_limit(None);
+    reloaded.flush().unwrap();
+    assert_eq!(reloaded.records(REFS_CHUNK).count(), 0);
+    assert!(RefDescriptor::parse(&reloaded.tree.nodes.get(REFS).unwrap()).is_none());
+
+    // A truncated chunk cannot match the declared length; the reopen must
+    // recount and sweep the orphan.
+    let (mut map, id, orphan_key) = plant(LIMIT);
+    let chunk = map.tree.nodes.get(ref_chunk_key(1)).unwrap();
+    map.tree
+        .nodes
+        .insert(ref_chunk_key(1), &chunk[..chunk.len() / 2]);
+    drop(map);
+
+    let mut reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert!(
+        !reopened.tree.nodes.contains_key(orphan_key),
+        "a truncated chunk must force a recount that sweeps the orphan"
+    );
+    let stats = reopened.verify_and_gc().unwrap();
+    assert!(stats.live_objects >= 9);
+    assert_eq!(
+        reopened.get(reopened.main_branch(), &5).unwrap(),
+        Some(vec![5; 2048])
+    );
+
+    // A missing chunk is equally unsafe to trust.
+    let (mut map, id, orphan_key) = plant(LIMIT);
+    map.tree.nodes.remove(ref_chunk_key(1));
+    drop(map);
+    let mut reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert!(
+        !reopened.tree.nodes.contains_key(orphan_key),
+        "a missing chunk must force a recount that sweeps the orphan"
+    );
+    assert_eq!(
+        reopened.get(reopened.main_branch(), &2).unwrap(),
+        Some(vec![2; 2048])
+    );
+    reopened.verify_and_gc().unwrap();
+    set_refs_chunk_limit(None);
+
+    // A damaged descriptor must not be trusted for an eager allocation: a
+    // corrupt 18-byte row naming petabytes has to fall back to a recount
+    // instead of reserving (and aborting on) the declared size.
+    let (mut map, id, orphan_key) = plant(LIMIT);
+    let bogus = RefDescriptor {
+        chunks: u32::MAX,
+        total_len: u64::from(u32::MAX) * REFS_CHUNK_MAX as u64,
+    };
+    map.tree.nodes.insert(REFS, bogus.bytes());
+    drop(map);
+
+    let mut reopened = VerMap::<u32, Vec<u8>>::from_meta(id).unwrap();
+    assert!(
+        !reopened.tree.nodes.contains_key(orphan_key),
+        "a damaged descriptor must force a recount that sweeps the orphan"
+    );
+    assert_eq!(
+        reopened.get(reopened.main_branch(), &6).unwrap(),
+        Some(vec![6; 2048])
+    );
+    reopened.verify_and_gc().unwrap();
+    set_refs_chunk_limit(None);
+}
+
+/// A chunk row is written as a real point entry: physical map prefix plus the
+/// five-byte chunk key plus the payload. The installed engine accepts an
+/// entry whose key and value total exactly its point-entry limit and rejects
+/// one byte more. Verify that exact boundary on a real engine rather than
+/// relying on the production 8 MiB chunk size's headroom.
+#[test]
+fn chunk_row_payload_fits_the_installed_engine_entry_limit() {
+    use crate::basic::persistent_btree::REFS_CHUNK_MAX;
+    use crate::versioned::store::ref_chunk_key;
+    use vsdb_core::{
+        MAX_WRITE_ENTRY_SIZE, MapxRaw, StorageErrorKind, common::PREFIX_SIZE,
+    };
+
+    // Compile-time headroom for the production chunk size: the physical
+    // prefix, the chunk key and `REFS_CHUNK_MAX` must fit one point entry.
+    const _: () = assert!(PREFIX_SIZE + 5 + REFS_CHUNK_MAX <= MAX_WRITE_ENTRY_SIZE);
+
+    let key = ref_chunk_key(0);
+    let max_val = MAX_WRITE_ENTRY_SIZE - PREFIX_SIZE - key.len();
+
+    let mut map = MapxRaw::new();
+
+    // Exactly at the limit: prefix + key + value == MAX_WRITE_ENTRY_SIZE.
+    let mut fitting = vec![0x5au8; max_val];
+    let mut batch = map.batch();
+    batch.insert(key, &fitting);
+    batch.commit_sync().unwrap();
+    let saved = map.get(key).expect("the exact-limit entry must be stored");
+    assert_eq!(saved.len(), max_val);
+    assert!(saved.iter().all(|&byte| byte == 0x5a));
+
+    // One byte over the limit is rejected by the installed engine.
+    fitting.push(0);
+    let mut batch = map.batch();
+    batch.insert(key, &fitting);
+    let err = batch
+        .commit_sync()
+        .expect_err("one byte over the engine point-entry limit must be rejected");
+    assert!(
+        matches!(
+            err,
+            VsdbError::Storage {
+                kind: StorageErrorKind::InvalidArgument,
+                ..
+            }
+        ),
+        "unexpected rejection classification: {err:?}"
+    );
+    // The rejected batch left the accepted row intact.
+    assert_eq!(map.get(key).unwrap().len(), max_val);
 }

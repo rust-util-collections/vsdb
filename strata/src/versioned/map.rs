@@ -29,6 +29,7 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+use vsdb_core::basic::mapx_raw::MapxRawReadView;
 
 /// Both sides of a branch's working diff, retained from the same branch row.
 pub(crate) struct BranchRoots {
@@ -306,6 +307,44 @@ impl<K, V> VerMap<K, V> {
         }
     }
 
+    /// Reads one commit row from a captured view, distinguishing an absent
+    /// row from a malformed one.
+    fn commit_in_view(
+        view: &MapxRawReadView<'_>,
+        id: CommitId,
+    ) -> Result<Option<Commit>> {
+        view.try_get_with(row(COMMIT, id.raw()), |raw| Commit::parse(id, raw))
+    }
+
+    /// Reads an ancestry row that must exist, reporting an absent row as a
+    /// corrupt history rather than a missing commit.
+    fn history_commit_in_view(
+        view: &MapxRawReadView<'_>,
+        id: CommitId,
+    ) -> Result<Commit> {
+        match Self::commit_in_view(view, id) {
+            Ok(Some(commit)) => Ok(commit),
+            Ok(None) => Err(corrupt(
+                VsdbError::CommitNotFound { commit_id: id }.to_string(),
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Reads one required parent row from a captured view. A malformed row
+    /// panics exactly like [`get_commit`](Self::get_commit), and so does an
+    /// absent parent: a reachable commit graph must retain every parent it
+    /// names. Only endpoints use [`endpoint_commit`](Self::endpoint_commit),
+    /// where absence is reported as `None`.
+    fn checked_history_commit(
+        view: &MapxRawReadView<'_>,
+        id: CommitId,
+        what: &str,
+    ) -> Commit {
+        Self::history_commit_in_view(view, id)
+            .unwrap_or_else(|err| panic!("vsdb: {what} read failed: {err}"))
+    }
+
     pub(super) fn publish_edits(&mut self, edits: Edits, sync: bool) -> Result<()> {
         let hdr = match Header::get(&self.tree.nodes) {
             Ok(hdr) => hdr,
@@ -545,6 +584,13 @@ where
         self.save_handle_meta(self)
     }
 
+    /// Saves one handle view while preserving the metadata of other views of
+    /// the same node. The first save for a node keeps the primary path; a
+    /// later view whose encoding differs writes a type-tagged sidecar. Once
+    /// this view's sidecar exists, every later save of this view rewrites the
+    /// sidecar — never the primary — so a repeat save repairs the file the
+    /// loader selects and a damaged sidecar cannot leave the view
+    /// unrestorable.
     pub(crate) fn save_handle_meta<T: Serialize>(
         &self,
         handle: &T,
@@ -554,11 +600,23 @@ where
         let primary = self.namespace().meta_path(id.map_id);
         let bytes = postcard::to_allocvec(handle)?;
         let _guard = self.tree.lock_meta_save();
-        let path = match fs::read(&primary) {
-            Ok(saved) if saved != bytes => typed_meta_path::<T>(&primary),
-            Ok(_) => primary,
-            Err(err) if err.kind() == ErrorKind::NotFound => primary,
+        let sidecar = typed_meta_path::<T>(&primary);
+        let sidecar_exists = match fs::metadata(&sidecar) {
+            Ok(_) => true,
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
             Err(err) => return Err(err.into()),
+        };
+        // An existing sidecar is the file the loader for this view selects,
+        // so write there even when the primary already holds identical bytes.
+        let path = if sidecar_exists {
+            sidecar
+        } else {
+            match fs::read(&primary) {
+                Ok(saved) if saved != bytes => sidecar,
+                Ok(_) => primary,
+                Err(err) if err.kind() == ErrorKind::NotFound => primary,
+                Err(err) => return Err(err.into()),
+            }
         };
         crate::common::create_dir_all_durable(path.parent().expect("has parent"))?;
         crate::common::atomic_write_file(&path, &bytes)?;
@@ -927,6 +985,13 @@ where
         self.ensure_writable("versioned map commit")?;
         let state = self.get_branch(branch)?;
 
+        // The new commit references the current head as its parent. Verify
+        // that row before publishing, so a missing or malformed head cannot
+        // beget a child that points at absent history.
+        if state.head != NO_COMMIT {
+            self.get_history_commit(state.head)?;
+        }
+
         let mut hdr = Header::get(&self.tree.nodes)?;
         let id = CommitId::from_raw(hdr.next_commit);
         hdr.next_commit = id
@@ -1203,6 +1268,21 @@ where
     }
 
     fn try_find_merge_bases(&self, a: CommitId, b: CommitId) -> Result<Vec<CommitId>> {
+        // Select one committed snapshot for the endpoint checks and every
+        // parent fetch, so a concurrent rollback cannot mix generations
+        // within a single ancestry walk.
+        let view = self.tree.nodes.read_view();
+        #[cfg(test)]
+        super::test::before_ancestry_walk();
+        self.try_find_merge_bases_in(&view, a, b)
+    }
+
+    fn try_find_merge_bases_in(
+        &self,
+        view: &MapxRawReadView<'_>,
+        a: CommitId,
+        b: CommitId,
+    ) -> Result<Vec<CommitId>> {
         const FROM_A: u8 = 0b001;
         const FROM_B: u8 = 0b010;
         const BOTH: u8 = FROM_A | FROM_B;
@@ -1211,14 +1291,9 @@ where
         // Nonexistent IDs are not DAG nodes; without this guard,
         // `find_merge_bases(x, x)` would report a nonexistent `x`
         // as its own merge base.
-        match (self.get_commit_inner(a), self.get_commit_inner(b)) {
-            (Ok(_), Ok(_)) => {}
-            (Err(VsdbError::CommitNotFound { .. }), Ok(_))
-            | (Ok(_), Err(VsdbError::CommitNotFound { .. }))
-            | (
-                Err(VsdbError::CommitNotFound { .. }),
-                Err(VsdbError::CommitNotFound { .. }),
-            ) => return Ok(vec![]),
+        match (Self::commit_in_view(view, a), Self::commit_in_view(view, b)) {
+            (Ok(Some(_)), Ok(Some(_))) => {}
+            (Ok(_), Ok(_)) => return Ok(vec![]),
             (Err(err), _) | (_, Err(err)) => return Err(err),
         }
 
@@ -1269,7 +1344,7 @@ where
                 // Everything below a common commit is dominated.
                 f |= STALE;
             }
-            let c = self.get_history_commit(id)?;
+            let c = Self::history_commit_in_view(view, id)?;
             for &parent in &c.parents {
                 mark(&mut flags, &mut heap, &mut non_stale_count, parent, f);
             }
@@ -1325,24 +1400,41 @@ where
     /// # Ok::<(), vsdb::VsdbError>(())
     /// ```
     pub fn commit_distance(&self, from: CommitId, ancestor: CommitId) -> Option<u64> {
+        // One committed snapshot covers both endpoint checks and the walk,
+        // so a concurrent rollback cannot delete a parent between hops.
+        let view = self.tree.nodes.read_view();
+        #[cfg(test)]
+        super::test::before_ancestry_walk();
         // Both endpoints must be real commits; otherwise
         // `commit_distance(x, x)` would report distance 0 for a
         // nonexistent `x`.
-        self.get_commit(from)?;
-        self.get_commit(ancestor)?;
-        let mut cur = from;
+        let from_commit = self.endpoint_commit(&view, from)?;
+        self.endpoint_commit(&view, ancestor)?;
+        let mut cur = from_commit;
         let mut count = 0u64;
-        while cur != ancestor {
-            if cur == NO_COMMIT {
+        while cur.id != ancestor {
+            let parent = cur.parents.first().copied().unwrap_or(NO_COMMIT);
+            if parent == NO_COMMIT {
                 return None;
             }
-            let c = self
-                .get_history_commit(cur)
-                .expect("vsdb: commit history read failed");
-            cur = c.parents.first().copied().unwrap_or(NO_COMMIT);
+            cur = Self::checked_history_commit(&view, parent, "commit history");
             count += 1;
         }
         Some(count)
+    }
+
+    /// Endpoint lookup for [`commit_distance`](Self::commit_distance):
+    /// absent endpoints return `None`, while genuinely unreadable history
+    /// keeps the documented panic diagnostic.
+    fn endpoint_commit(
+        &self,
+        view: &MapxRawReadView<'_>,
+        id: CommitId,
+    ) -> Option<Commit> {
+        match Self::commit_in_view(view, id) {
+            Ok(commit) => commit,
+            Err(err) => panic!("vsdb: commit read failed: {err}"),
+        }
     }
 
     /// Retrieves a commit by its ID.

@@ -297,8 +297,8 @@ impl Node {
     pub(crate) fn encode_with(
         &self,
         edges: &mut Vec<NodeId>,
-        mut alloc_blob: impl FnMut(&[u8]) -> NodeId,
-    ) -> Vec<u8> {
+        mut alloc_blob: impl FnMut(&[u8]) -> Result<NodeId>,
+    ) -> Result<Vec<u8>> {
         let n = self.key_count();
         let leaf = matches!(self, Self::Leaf { .. });
         let keys = match self {
@@ -319,7 +319,7 @@ impl Node {
                         *id
                     }
                     LeafVal::Bytes(v) if v.len() > 1024 => {
-                        let blob = alloc_blob(v);
+                        let blob = alloc_blob(v)?;
                         edges.push(blob);
                         blob
                     }
@@ -336,7 +336,7 @@ impl Node {
             raw[2 + 12 * n..10 + 12 * n].copy_from_slice(&children[n].to_le_bytes());
             edges.extend_from_slice(children);
         }
-        raw
+        Ok(raw)
     }
 
     #[cfg(test)]
@@ -350,6 +350,7 @@ impl Node {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut edges = Vec::new();
         self.encode_with(&mut edges, |_| panic!("test page requires blob store"))
+            .expect("test page encode")
     }
     pub(crate) fn decode_children(raw: &[u8]) -> Vec<NodeId> {
         let page = NodeView::open(raw).expect("invalid B+ tree page header");

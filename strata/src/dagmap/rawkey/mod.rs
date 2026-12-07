@@ -134,10 +134,16 @@ where
     /// Persists this instance's metadata to disk so that it can be
     /// recovered later via [`from_meta`](Self::from_meta).
     ///
+    /// One node can be saved through several handle views. The first save
+    /// for a node keeps the primary metadata path; a later view writes a
+    /// type-tagged sidecar, and once this view has a sidecar every later
+    /// save of it rewrites that sidecar so a repeat save repairs the file
+    /// that restoring the view selects.
+    ///
     /// Returns the `instance_id` that should be passed to `from_meta`.
     pub fn save_meta(&self) -> Result<InstanceId> {
         let id = self.instance_id();
-        crate::common::save_instance_meta(id, self)?;
+        crate::common::save_typed_instance_meta(id, self)?;
         Ok(id)
     }
 
@@ -147,7 +153,7 @@ where
     /// contains the data referenced by this instance ID.
     pub fn from_meta(instance_id: impl Into<InstanceId>) -> Result<Self> {
         let id = instance_id.into();
-        crate::common::load_instance_meta_checked(
+        crate::common::load_typed_instance_meta_checked(
             id,
             |frame| {
                 Ok(Self {

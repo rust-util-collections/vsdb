@@ -1768,3 +1768,340 @@ fn new_in_keeps_explicit_namespace_during_tls_teardown() {
     crate::Namespace::close_by_id(ns_id).unwrap();
     crate::Namespace::destroy(ns_id).unwrap();
 }
+
+fn row_snapshot(db: &SlotDex64<u64>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    db.store.iter().collect()
+}
+
+type CacheSnapshot = (u64, u64, u64, Vec<Vec<(u64, u64)>>);
+
+fn cache_snapshot(db: &SlotDex64<u64>) -> CacheSnapshot {
+    (
+        db.total_cache,
+        db.generation,
+        db.slot_rows,
+        db.levels
+            .iter()
+            .map(|lv| lv.buckets.iter().map(|(&k, &v)| (k, v)).collect())
+            .collect(),
+    )
+}
+
+/// A stored zero, malformed width, or missing level-0 row must be rejected
+/// before an insert or remove mutates any row or cache.
+#[test]
+fn invalid_level_zero_counts_reject_mutations_before_publication() {
+    let mut db = SlotDex64::<u64>::new(8, false).unwrap();
+    db.insert(1, 10).unwrap();
+    db.insert_batch([(2, 20), (2, 21)]).unwrap();
+    db.insert(3, 30).unwrap();
+
+    // An occupied slot whose count row reads as zero bytes.
+    db.store.insert(level_key(0, &1u64), vec![0u8; 8]);
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.insert(1, 11), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        db.insert_batch([(1, 12)]),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+
+    // A live entry whose level-0 row was deleted cannot be removed.
+    db.store.remove(level_key(0, &2u64));
+    db.store.remove(level_key(0, &3u64));
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.remove(2, &20), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(db.remove(3, &30), Err(VsdbError::Corrupt { .. })));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+
+    // Healthy controls: a new slot starts from an absent row and removing
+    // the last key deletes its level-0 row.
+    let mut ok = SlotDex64::<u64>::new(8, false).unwrap();
+    ok.insert(7, 70).unwrap();
+    ok.insert(7, 71).unwrap();
+    assert_eq!(ok.count(7..=7), 2);
+    ok.remove(7, &71).unwrap();
+    ok.remove(7, &70).unwrap();
+    assert_eq!(ok.count(7..=7), 0);
+    assert!(!ok.store.contains_key(level_key(0, &7u64)));
+}
+
+/// An occupied slot whose level-0 count row is missing must reject both
+/// insertion paths instead of republishing a count the entries contradict.
+#[test]
+fn insert_rejects_a_missing_level_zero_row_for_an_occupied_slot() {
+    let mut db = SlotDex64::<u64>::new(8, false).unwrap();
+    db.insert(1, 10).unwrap();
+    db.store.remove(level_key(0, &1u64));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    assert_eq!(db.total(), 1);
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.insert(1, 11), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        db.insert_batch([(1, 12)]),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+    assert!(db.store.contains_key(entry_key(&1u64, &10u64)));
+
+    // A genuinely new slot still starts from its absent row.
+    db.insert(2, 20).unwrap();
+    assert_eq!(db.count(2..=2), 1);
+    assert_eq!(db.total(), 2);
+}
+
+/// A populated upper-tier bucket whose row is missing must reject both
+/// insertion paths instead of publishing a bucket count below its entries.
+#[test]
+fn insert_rejects_a_missing_tier_bucket_for_a_populated_bucket() {
+    let mut db = SlotDex64::<u64>::new(2, false).unwrap();
+    for slot in 0..8u64 {
+        db.insert(slot, slot).unwrap();
+    }
+    assert!(!db.levels.is_empty(), "fixture must have an upper tier");
+    let floor = aligned(0u64, db.levels[0].floor_base);
+    db.store.remove(level_key(1, &floor));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    assert!(!db.levels[0].buckets.contains_key(&floor));
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.insert(0, 99), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        db.insert_batch([(0, 98)]),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+}
+
+/// Every post-mutation total, count and bucket is checked before any row is
+/// published, and the same computed value feeds the cache after commit.
+#[test]
+fn count_arithmetic_overflow_is_rejected_before_publication() {
+    // Total overflow.
+    let mut db = SlotDex64::<u64>::new(8, false).unwrap();
+    db.insert(1, 10).unwrap();
+    db.store
+        .insert(TOTAL_KEY, total_record(u64::MAX, db.generation));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.insert(2, 20), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        db.insert_batch([(3, 30)]),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+
+    // Level-0 count overflow.
+    let mut db = SlotDex64::<u64>::new(8, false).unwrap();
+    db.insert(1, 10).unwrap();
+    db.store.insert(level_key(0, &1u64), encode_cnt(u64::MAX));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.insert(1, 11), Err(VsdbError::Corrupt { .. })));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+
+    // Tier-growth aggregate overflow: three tierless slot rows at capacity 2
+    // promote on the next distinct slot, aggregating two saturated counts.
+    let mut db = SlotDex64::<u64>::new(2, false).unwrap();
+    for slot in 0..3u64 {
+        db.insert(slot, slot).unwrap();
+    }
+    assert!(db.levels.is_empty());
+    for slot in [0u64, 1] {
+        db.store.insert(level_key(0, &slot), encode_cnt(u64::MAX));
+    }
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.insert(3, 30), Err(VsdbError::Corrupt { .. })));
+    assert!(db.levels.is_empty());
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+
+    // A late failure after a valid batch prefix publishes nothing, and a
+    // restored fixture accepts a subsequent valid batch.
+    let mut db = SlotDex64::<u64>::new(8, false).unwrap();
+    db.insert(0, 0).unwrap();
+    db.store.insert(level_key(0, &0u64), encode_cnt(u64::MAX));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(
+        db.insert_batch([(5, 50), (0, 51)]),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+    db.store.insert(level_key(0, &0u64), encode_cnt(1));
+    db.insert_batch([(0, 51)]).unwrap();
+    assert_eq!(db.count(0..=0), 2);
+}
+
+/// A persisted total of zero cannot cover a live removable entry. The
+/// checked decrement must reject the removal before publishing anything, and
+/// restoring the fixture must make it succeed again.
+#[test]
+fn remove_rejects_a_zero_total_without_publishing() {
+    let mut db = SlotDex64::<u64>::new(8, false).unwrap();
+    db.insert(1, 10).unwrap();
+    db.store.insert(TOTAL_KEY, total_record(0, db.generation));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    assert_eq!(db.total_cache, 0);
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.remove(1, &10), Err(VsdbError::Corrupt { .. })));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+    assert_eq!(db.count(1..=1), 1);
+
+    db.store.insert(TOTAL_KEY, total_record(1, db.generation));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    db.remove(1, &10).unwrap();
+    assert_eq!(db.count(1..=1), 0);
+    assert_eq!(db.total(), 0);
+}
+
+/// A live entry whose upper-tier bucket row is missing cannot be removed:
+/// the removal must not publish a count that no row can hold.
+#[test]
+fn remove_rejects_a_missing_tier_bucket_without_publishing() {
+    let mut db = SlotDex64::<u64>::new(2, false).unwrap();
+    for slot in 0..8u64 {
+        db.insert(slot, slot).unwrap();
+    }
+    assert!(!db.levels.is_empty(), "fixture must have an upper tier");
+    let floor = aligned(0u64, db.levels[0].floor_base);
+    db.store.remove(level_key(1, &floor));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    assert!(!db.levels[0].buckets.contains_key(&floor));
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.remove(0, &0), Err(VsdbError::Corrupt { .. })));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+}
+
+/// A damaged top tier that the shrink stage would otherwise drop whole still
+/// reports its missing bucket for the removed entry. Shrinking the tier must
+/// not mask the corruption and publish the removal.
+#[test]
+fn remove_rejects_a_missing_bucket_in_a_shrinkable_top_tier() {
+    let mut db = SlotDex64::<u64>::new(2, false).unwrap();
+    // Four distinct slots fill both level-1 buckets, so the damaged tier
+    // normally survives the shrink gate; deleting one bucket leaves it
+    // degenerate and eligible for the shrink path.
+    for slot in 0..4u64 {
+        db.insert(slot, slot).unwrap();
+    }
+    assert_eq!(db.levels.len(), 1, "fixture must have one upper tier");
+    let floor = aligned(0u64, db.levels[0].floor_base);
+    db.store.remove(level_key(1, &floor));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    assert_eq!(
+        db.levels[0].buckets.len(),
+        1,
+        "tier must be degenerately small"
+    );
+    assert!(!db.levels[0].buckets.contains_key(&floor));
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.remove(0, &0), Err(VsdbError::Corrupt { .. })));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+    assert_eq!(db.total(), 4);
+    assert_eq!(db.count(0..=0), 1);
+}
+
+/// Upper-tier bucket counts are checked like level-0 counts before any row
+/// is published.
+#[test]
+fn tier_bucket_overflow_is_rejected_before_publication() {
+    let mut db = SlotDex64::<u64>::new(2, false).unwrap();
+    for slot in 0..8u64 {
+        db.insert(slot, slot).unwrap();
+    }
+    assert!(!db.levels.is_empty(), "fixture must have an upper tier");
+    let floor = aligned(0u64, db.levels[0].floor_base);
+    db.store.insert(level_key(1, &floor), encode_cnt(u64::MAX));
+    let mut db: SlotDex64<u64> =
+        postcard::from_bytes(&postcard::to_allocvec(&db).unwrap()).unwrap();
+    let rows = row_snapshot(&db);
+    let caches = cache_snapshot(&db);
+    assert!(matches!(db.insert(0, 99), Err(VsdbError::Corrupt { .. })));
+    assert_eq!(row_snapshot(&db), rows);
+    assert_eq!(cache_snapshot(&db), caches);
+}
+
+/// Reopening validates level-0 rows whether or not upper tiers exist, using
+/// the same checked decoder as hydration.
+#[test]
+fn reopen_validates_level_zero_rows_with_and_without_tiers() {
+    let mut plain = SlotDex64::<u64>::new(4, false).unwrap();
+    plain.insert(1, 10).unwrap();
+    let plain_id = plain.save_meta().unwrap();
+    drop(plain);
+    let plain = SlotDex64::<u64>::from_meta(plain_id).unwrap();
+    assert_eq!(plain.total(), 1);
+    assert!(
+        plain.levels.is_empty(),
+        "tierless control must have no tiers"
+    );
+    assert_eq!(
+        plain.slot_rows, 1,
+        "tierless reopen seeds the exact row count"
+    );
+
+    let mut db = SlotDex64::<u64>::new(2, false).unwrap();
+    for slot in 0..8u64 {
+        db.insert(slot, slot).unwrap();
+    }
+    assert!(!db.levels.is_empty(), "fixture must have an upper tier");
+    let id = db.save_meta().unwrap();
+    let original = db.store.get(level_key(0, &3u64)).unwrap();
+
+    for bad in [vec![1u8, 2, 3], vec![0u8; 8]] {
+        db.store.insert(level_key(0, &3u64), &bad);
+        let rows = row_snapshot(&db);
+        assert!(matches!(
+            SlotDex64::<u64>::from_meta(id),
+            Err(VsdbError::Corrupt { .. })
+        ));
+        // Recovery rejection performs no writes.
+        assert_eq!(row_snapshot(&db), rows);
+    }
+    db.store.insert(level_key(0, &3u64), &original);
+    let rows = row_snapshot(&db);
+    let reopened = SlotDex64::<u64>::from_meta(id).unwrap();
+    assert_eq!(reopened.total(), 8);
+    assert!(
+        !reopened.levels.is_empty(),
+        "tiered reopen restores the tiers"
+    );
+    assert_eq!(
+        reopened.slot_rows, 0,
+        "a tiered reopen keeps no level-0 row count"
+    );
+    // A successful tiered reopen is read-only with respect to the rows.
+    assert_eq!(row_snapshot(&db), rows);
+}

@@ -23,9 +23,13 @@ visible together.
 | `try_sync_wal()` on a map | Synchronizes preceding WAL-backed writes on its shard, including across rotation. It adds no data row or sequence. An untouched map has no assigned shard to fence. |
 | `Namespace::try_sync_wal()` | Visits each shard in the namespace. Each shard has its own durability boundary. A failure can leave earlier shards synchronized. Read-only fences perform no writes. |
 
-An empty ordinary batch checks writability and performs no write or fence,
-even with `commit_sync()`. A wiped batch stages a prefix deletion, so a
-wipe with zero replacements still has an effect.
+Constructing a batch on an untouched `MapxRaw` reserves that map's prefix:
+`batch()` resolves the prefix through the allocator, which can durably extend
+the process-wide prefix ceiling before the batch exists. The empty-commit
+guarantee therefore covers the commit, not construction. An empty ordinary
+batch checks writability and submits no shard data write or WAL fence, even
+with `commit_sync()`. A wiped batch stages a prefix deletion, so a wipe with
+zero replacements still has an effect.
 
 An I/O error after WAL append begins can leave an ambiguous recovery
 outcome. Establish the outcome before retrying an operation with

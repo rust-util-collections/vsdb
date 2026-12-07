@@ -46,6 +46,16 @@ A new raw map reserves its prefix on first use. `try_instance_id()` returns
 that identity and reports allocator I/O errors. `save_meta()` also propagates
 reservation errors, including on an empty map.
 
+### Entry size limits
+
+The storage engine bounds each point entry, including the map's physical
+prefix: the prefix, user key and value together may not exceed
+`vsdb_core::MAX_WRITE_ENTRY_SIZE` (~64 MiB). The engine's 8 MiB key limit
+also counts that eight-byte prefix, so a caller-supplied key is at most
+8 MiB minus the prefix. A direct `insert` panics when the engine rejects an
+entry; staging the same entry through a batch returns the rejection from
+`commit()` instead.
+
 ## Atomic batches and durability
 
 A batch created with `batch_wiped()` starts with a deletion covering the whole map.

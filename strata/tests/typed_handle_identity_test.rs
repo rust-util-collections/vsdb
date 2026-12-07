@@ -283,3 +283,276 @@ fn from_meta_preserves_corrupt_classifications() {
         Err(VsdbError::Corrupt { .. })
     ));
 }
+
+// A single DagMap node can be saved through several handle views. Each view
+// keeps its own metadata file while the first save retains the primary path.
+#[test]
+fn dagmap_views_keep_independent_metadata_for_one_node() {
+    use vsdb::{DagMap, DagMapRaw, DagMapRawKey};
+
+    common::setup();
+
+    // Save the byte-key view first (primary), then the raw view (sidecar),
+    // for the same node.
+    let mut keyed = DagMapRawKey::<u64>::new(None);
+    keyed.insert(b"k", &7u64);
+    let id = keyed.save_meta().unwrap();
+    let raw = keyed.into_inner();
+    assert_eq!(raw.save_meta().unwrap(), id);
+    drop(raw);
+
+    // Both views restore by the same node ID and see the same stored row.
+    let keyed = DagMapRawKey::<u64>::from_meta(id).unwrap();
+    assert_eq!(keyed.get(b"k"), Some(7));
+    let raw = DagMapRaw::from_meta(id).unwrap();
+    assert_eq!(raw.get(b"k"), Some(vec![7u8]));
+
+    // Repeated saves keep both views restorable.
+    let id2 = keyed.save_meta().unwrap();
+    let id3 = raw.save_meta().unwrap();
+    assert_eq!((id, id2, id3), (id, id, id));
+    assert_eq!(
+        DagMapRawKey::<u64>::from_meta(id).unwrap().get(b"k"),
+        Some(7)
+    );
+    assert_eq!(DagMapRaw::from_meta(id).unwrap().get(b"k"), Some(vec![7u8]));
+
+    // A typed view is independently restorable across repeated saves.
+    let typed = DagMap::<u64, u64>::new(None);
+    let typed_id = typed.save_meta().unwrap();
+    assert_eq!(typed.save_meta().unwrap(), typed_id);
+    let restored = DagMap::<u64, u64>::from_meta(typed_id).unwrap();
+    assert_eq!(restored.instance_id(), typed_id);
+}
+
+#[test]
+fn dagmap_metadata_fallbacks_and_rejections() {
+    use std::fs;
+    use vsdb::{DagMap, DagMapRaw, DagMapRawKey, VsdbError};
+
+    common::setup();
+    let ns = vsdb::Namespace::default_ns();
+
+    // A legacy primary-only frame (no type-tagged sidecar) still restores.
+    let legacy = DagMapRawKey::<u64>::new(None);
+    let legacy_id = legacy.instance_id();
+    let primary = ns.meta_path(legacy_id.map_id);
+    fs::create_dir_all(primary.parent().unwrap()).unwrap();
+    fs::write(&primary, postcard::to_allocvec(&legacy).unwrap()).unwrap();
+    drop(legacy);
+    assert_eq!(
+        DagMapRawKey::<u64>::from_meta(legacy_id)
+            .unwrap()
+            .instance_id(),
+        legacy_id
+    );
+
+    // Restoring that primary as a different handle type is rejected.
+    assert!(matches!(
+        DagMapRaw::from_meta(legacy_id),
+        Err(VsdbError::Decode { .. })
+    ));
+    assert!(matches!(
+        DagMap::<u64, u64>::from_meta(legacy_id),
+        Err(VsdbError::Decode { .. })
+    ));
+
+    // A frame naming another node cannot be restored under this node's ID.
+    let other = DagMapRawKey::<u64>::new(None);
+    let keyed = DagMapRawKey::<u64>::new(None);
+    let keyed_id = keyed.instance_id();
+    let other_frame = postcard::to_allocvec(&other).unwrap();
+    fs::write(ns.meta_path(keyed_id.map_id), other_frame).unwrap();
+    assert!(matches!(
+        DagMapRawKey::<u64>::from_meta(keyed_id),
+        Err(VsdbError::Decode { .. })
+    ));
+
+    // A damaged type-tagged sidecar fails instead of silently falling back
+    // to the primary view. Make the fallback discriminating: the primary is
+    // a valid raw frame for this same node, so only the selected damaged
+    // sidecar can explain the failure.
+    let mut keyed = DagMapRawKey::<u64>::new(None);
+    keyed.insert(b"k", &7u64);
+    let id = keyed.save_meta().unwrap();
+    let raw = keyed.into_inner();
+    // The first save kept the keyed frame at the primary path; the raw view
+    // then wrote its own type-tagged sidecar.
+    raw.save_meta().unwrap();
+    // Replace the primary with a valid same-ID raw frame through the generic
+    // metadata API so a silent primary fallback would succeed and only the
+    // sidecar distinguishes the two outcomes.
+    vsdb::common::save_instance_meta(id, &raw).unwrap();
+
+    let sidecar = {
+        let prefix = format!("{:016x}.view-", id.map_id);
+        let dir = ns.meta_path(id.map_id).parent().unwrap().to_path_buf();
+        let mut found: Vec<std::path::PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "fixture must have exactly one raw sidecar");
+        found.pop().unwrap()
+    };
+
+    fs::write(&sidecar, b"not a handle").unwrap();
+    // The damaged sidecar is selected, and the loader must not fall back to
+    // the valid raw frame at the primary path.
+    assert!(DagMapRaw::from_meta(id).is_err());
+
+    // Saving the raw view writes the file the loader selects, repairing the
+    // sidecar even though the primary already holds identical bytes.
+    raw.save_meta().unwrap();
+    assert_eq!(DagMapRaw::from_meta(id).unwrap().get(b"k"), Some(vec![7u8]));
+
+    // Re-damaged sidecars fail again; the repair is not a one-time fallback.
+    fs::write(&sidecar, b"not a handle").unwrap();
+    assert!(DagMapRaw::from_meta(id).is_err());
+
+    // Removing the sidecar restores the legacy primary fallback, which now
+    // reads the identical valid raw frame.
+    fs::remove_file(&sidecar).unwrap();
+    assert_eq!(DagMapRaw::from_meta(id).unwrap().get(b"k"), Some(vec![7u8]));
+
+    // A valid frame followed by one extra byte is rejected by the strict
+    // end-of-file check that guards the selected sidecar.
+    let mut trailing = postcard::to_allocvec(&raw).unwrap();
+    trailing.push(0);
+    fs::write(&sidecar, &trailing).unwrap();
+    assert!(matches!(
+        DagMapRaw::from_meta(id),
+        Err(VsdbError::Decode { .. })
+    ));
+    drop(raw);
+}
+
+// Two first saves of different views of one unsaved node race for the shared
+// primary metadata path. The save must serialize path selection through the
+// write, so each view ends up in its own file and both restore by one ID.
+#[test]
+fn concurrent_first_saves_of_one_node_keep_every_view_restorable() {
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+    use vsdb::{DagMapRaw, DagMapRawKey};
+
+    common::setup();
+
+    // Two live handles over the same node: the keyed view is serialized and
+    // restored, while the raw view comes from consuming the original.
+    let mut keyed = DagMapRawKey::<u64>::new(None);
+    keyed.insert(b"k", &7u64);
+    let id = keyed.instance_id();
+    let keyed_bytes = postcard::to_allocvec(&keyed).unwrap();
+    let raw = keyed.into_inner();
+    let keyed: DagMapRawKey<u64> = postcard::from_bytes(&keyed_bytes).unwrap();
+    assert_eq!(keyed.instance_id(), id);
+    assert_eq!(raw.instance_id(), id);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let save_keyed = {
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            keyed.save_meta().unwrap();
+        })
+    };
+    let save_raw = {
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            barrier.wait();
+            raw.save_meta().unwrap();
+        })
+    };
+    save_keyed.join().unwrap();
+    save_raw.join().unwrap();
+
+    // A lost selection overwrites one view's primary file; the loser then
+    // fails its type check instead of restoring.
+    assert_eq!(
+        DagMapRawKey::<u64>::from_meta(id).unwrap().get(b"k"),
+        Some(7)
+    );
+    assert_eq!(DagMapRaw::from_meta(id).unwrap().get(b"k"), Some(vec![7u8]));
+}
+
+// `VerMap` and `VerMapWithProof` share one node ID and the same primary /
+// type-tagged sidecar scheme as DagMap. A repeated save must repair the file
+// that restoring the view selects, even when the primary already holds
+// identical bytes.
+#[test]
+fn versioned_handle_sidecars_are_repaired_by_repeated_saves() {
+    use std::fs;
+    use vsdb::{MptCalc, VerMap, VerMapWithProof};
+
+    common::setup();
+    let ns = vsdb::Namespace::default_ns();
+    let sole_sidecar = |id: vsdb::InstanceId| {
+        let dir = ns.meta_path(id.map_id).parent().unwrap().to_path_buf();
+        let prefix = format!("{:016x}.view-", id.map_id);
+        let mut found: Vec<std::path::PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "fixture must have exactly one sidecar");
+        found.pop().unwrap()
+    };
+
+    // Plain `VerMap` view: write a foreign frame to the primary so the save
+    // selects a sidecar, then make the primary hold the identical plain
+    // frame so only the sidecar distinguishes the two load outcomes.
+    let plain = VerMap::<u64, u64>::new();
+    let id = plain.save_meta().unwrap();
+    fs::write(ns.meta_path(id.map_id), b"not a handle").unwrap();
+    plain.save_meta().unwrap();
+    vsdb::common::save_instance_meta(id, &plain).unwrap();
+
+    let sidecar = sole_sidecar(id);
+    fs::write(&sidecar, b"not a handle").unwrap();
+    assert!(VerMap::<u64, u64>::from_meta(id).is_err());
+    // The repeated save writes the sidecar the loader selects.
+    plain.save_meta().unwrap();
+    assert_eq!(VerMap::<u64, u64>::from_meta(id).unwrap().instance_id(), id);
+    // The repair is not a one-time fallback: damaging the sidecar fails
+    // again, and removing it restores from the identical primary frame.
+    fs::write(&sidecar, b"not a handle").unwrap();
+    assert!(VerMap::<u64, u64>::from_meta(id).is_err());
+    fs::remove_file(&sidecar).unwrap();
+    assert_eq!(VerMap::<u64, u64>::from_meta(id).unwrap().instance_id(), id);
+
+    // Proof wrapper view: the wrapper's sidecar is created after the plain
+    // frame owns the primary, then the primary is replaced with the identical
+    // wrapper frame.
+    let plain = VerMap::<u64, u64>::new();
+    let id = plain.save_meta().unwrap();
+    let proof = VerMapWithProof::<u64, u64, MptCalc>::from_map(plain);
+    proof.save_meta().unwrap();
+    vsdb::common::save_instance_meta(id, &proof).unwrap();
+
+    let sidecar = sole_sidecar(id);
+    fs::write(&sidecar, b"not a handle").unwrap();
+    assert!(VerMapWithProof::<u64, u64, MptCalc>::from_meta(id).is_err());
+    proof.save_meta().unwrap();
+    assert_eq!(
+        VerMapWithProof::<u64, u64, MptCalc>::from_meta(id)
+            .unwrap()
+            .instance_id(),
+        id
+    );
+    fs::remove_file(&sidecar).unwrap();
+    assert_eq!(
+        VerMapWithProof::<u64, u64, MptCalc>::from_meta(id)
+            .unwrap()
+            .instance_id(),
+        id
+    );
+}

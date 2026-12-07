@@ -61,6 +61,8 @@ pub(crate) use nodes::{
 pub use types::{EMPTY_ROOT, NodeId};
 const STANDALONE_ALLOCATOR: [u8; 1] = [9];
 pub(crate) use persist::FailedPublish;
+#[cfg(test)]
+pub(crate) use persist::{REFS_CHUNK_MAX, set_refs_chunk_limit};
 pub(crate) use types::{InsertResult, NodeRef, RemoveResult};
 
 // =========================================================================
@@ -1315,14 +1317,16 @@ impl PersistentBTree {
         class: u64,
         raw: Vec<u8>,
         children: Vec<NodeId>,
-    ) -> NodeId {
+    ) -> Result<NodeId> {
         let serial = self
             .runtime
             .next_id
             .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
                 (next < LEAF).then_some(next + 1)
             })
-            .expect("B+ tree object IDs exhausted");
+            .map_err(|_| VsdbError::Other {
+                detail: "B+ tree object IDs exhausted".into(),
+            })?;
         let id = class | serial;
         self.pending_bytes += raw.len() + 9;
         self.pending.insert(id, raw);
@@ -1336,14 +1340,14 @@ impl PersistentBTree {
                 refs.edges.insert(id, children.into_boxed_slice());
             }
         }
-        id
+        Ok(id)
     }
 
-    fn alloc(&mut self, node: &Node) -> NodeId {
+    fn alloc(&mut self, node: &Node) -> Result<NodeId> {
         let mut edges = Vec::new();
         let raw = node.encode_with(&mut edges, |v| {
             self.alloc_object(BLOB, v.to_vec(), Vec::new())
-        });
+        })?;
         let class = match node {
             Node::Internal { .. } => 0,
             Node::Leaf { .. } if edges.is_empty() => LEAF,
@@ -1659,7 +1663,7 @@ impl PersistentBTree {
         let (keys, values): (Vec<_>, Vec<_>) =
             entries.map(|(k, v)| (k, LeafVal::Bytes(v))).unzip();
         let first = keys[0].clone();
-        let id = self.alloc(&Node::Leaf { keys, values });
+        let id = self.alloc(&Node::Leaf { keys, values })?;
         self.flush_pending_if_large()?;
         Ok((first, id))
     }
@@ -1677,7 +1681,7 @@ impl PersistentBTree {
             keys.push(separator);
             children.push(child);
         }
-        let id = self.alloc(&Node::Internal { keys, children });
+        let id = self.alloc(&Node::Internal { keys, children })?;
         self.flush_pending_if_large()?;
         Ok((first, id))
     }

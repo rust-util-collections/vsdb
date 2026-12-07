@@ -72,3 +72,7 @@ pub use common::namespace::{
 
 /// Maximum number of input slots in a single snapshot-bound grouped lookup.
 pub const MAX_GROUPED_READ_KEYS: usize = mmdb::MAX_GROUPED_READ_KEYS;
+
+/// Maximum size of one stored point entry as enforced by the storage engine:
+/// the map's physical prefix plus the user key plus the value.
+pub const MAX_WRITE_ENTRY_SIZE: usize = mmdb::MAX_WRITE_ENTRY_SIZE;

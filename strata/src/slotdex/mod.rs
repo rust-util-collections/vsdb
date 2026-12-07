@@ -94,10 +94,11 @@ where
     levels: Vec<Level<S>>,
     /// In-memory count of the committed level-0 rows (distinct populated
     /// slots). Consulted only by the "no tiers yet" growth gate, so it is
-    /// kept exact whenever `levels` is empty (seeded on open / re-seeded
-    /// when tier truncation empties `levels`; both scans are bounded —
-    /// a tier-less committed index never exceeds `tier_capacity + 1`
-    /// slot rows) and may go stale while tiers exist.
+    /// kept exact whenever `levels` is empty and may go stale while tiers
+    /// exist. Opening validates every level-0 row and seeds this count from
+    /// that walk (exact when tierless, otherwise zero); the re-seed scan
+    /// after tier truncation is bounded because a tier-less committed index
+    /// never exceeds `tier_capacity + 1` slot rows.
     slot_rows: EntryCnt,
     _p: PhantomData<K>,
 }
@@ -159,6 +160,20 @@ fn decode_cnt(raw: &[u8]) -> EntryCnt {
     EntryCnt::from_le_bytes(raw.try_into().expect("SlotDex: corrupt count width"))
 }
 
+/// Adds one to a persisted count before any row is published.
+fn checked_increment(value: EntryCnt, what: &str) -> Result<EntryCnt> {
+    value.checked_add(1).ok_or_else(|| VsdbError::Corrupt {
+        detail: format!("SlotDex {what} overflow"),
+    })
+}
+
+/// Subtracts one from a persisted count before any row is published.
+fn checked_decrement(value: EntryCnt, what: &str) -> Result<EntryCnt> {
+    value.checked_sub(1).ok_or_else(|| VsdbError::Corrupt {
+        detail: format!("SlotDex {what} underflow"),
+    })
+}
+
 fn decode_slot<S: SlotType>(raw: &[u8]) -> S {
     let mut bytes = S::Bytes::zeroed();
     bytes.as_mut().copy_from_slice(raw);
@@ -205,23 +220,33 @@ fn slot_entry_cnt<S: SlotType>(
     row.map_or(0, |v| decode_cnt(&v))
 }
 
-fn try_slot_entry_cnt<S: SlotType>(store: &MapxRaw, slot: S) -> Result<EntryCnt> {
+/// Reads one level-0 count row, distinguishing an absent row from a stored
+/// count. A present row must be a nonzero `u64`; an empty bucket has no row.
+fn try_slot_entry_cnt<S: SlotType>(
+    store: &MapxRaw,
+    slot: S,
+) -> Result<Option<EntryCnt>> {
     let decode = |raw: &[u8]| {
-        raw.try_into()
-            .map(EntryCnt::from_le_bytes)
-            .map_err(|_| VsdbError::Corrupt {
+        let count = raw.try_into().map(EntryCnt::from_le_bytes).map_err(|_| {
+            VsdbError::Corrupt {
                 detail: "invalid SlotDex tier count width".into(),
-            })
+            }
+        })?;
+        if count == 0 {
+            return Err(VsdbError::Corrupt {
+                detail: "empty SlotDex level-0 bucket".into(),
+            });
+        }
+        Ok(count)
     };
-    let row = if S::Bytes::LEN <= 32 {
+    if S::Bytes::LEN <= 32 {
         let mut key = [0; 34];
         key[0] = TAG_LEVEL;
         key[2..2 + S::Bytes::LEN].copy_from_slice(slot.to_bytes().as_ref());
-        store.try_get_with(&key[..2 + S::Bytes::LEN], decode)?
+        store.try_get_with(&key[..2 + S::Bytes::LEN], decode)
     } else {
-        store.try_get_with(level_key(0, &slot), decode)?
-    };
-    Ok(row.unwrap_or(0))
+        store.try_get_with(level_key(0, &slot), decode)
+    }
 }
 
 fn total_record(total: u64, generation: u64) -> [u8; 16] {
@@ -240,28 +265,28 @@ fn decode_total(raw: &[u8]) -> Result<(u64, u64)> {
     Ok((decode_cnt(&raw[..8]), decode_cnt(&raw[8..])))
 }
 
+fn missing_total() -> VsdbError {
+    VsdbError::Corrupt {
+        detail: "SlotDex: missing total row".into(),
+    }
+}
+
 fn read_total(row: Option<Vec<u8>>) -> Result<(u64, u64)> {
     match row.as_deref() {
         Some(raw) => decode_total(raw),
-        None => Err(VsdbError::Corrupt {
-            detail: "SlotDex: invalid total row length".into(),
-        }),
+        None => Err(missing_total()),
     }
 }
 
 fn try_read_total(store: &MapxRaw) -> Result<(u64, u64)> {
     store
         .try_get_with(TOTAL_KEY, decode_total)?
-        .ok_or_else(|| VsdbError::Corrupt {
-            detail: "SlotDex: invalid total row length".into(),
-        })
+        .ok_or_else(missing_total)
 }
 
 fn try_read_total_view(view: &MapxRawReadView<'_>) -> Result<(u64, u64)> {
     view.try_get_with(TOTAL_KEY, decode_total)?
-        .ok_or_else(|| VsdbError::Corrupt {
-            detail: "SlotDex: invalid total row length".into(),
-        })
+        .ok_or_else(missing_total)
 }
 
 // =========================================================================
@@ -414,17 +439,16 @@ where
         let view = store.read_view();
         let (total_cache, generation) = try_read_total_view(&view)?;
         let levels = Self::load_levels(&view, tier_capacity)?;
-        let slot_rows = if levels.is_empty() {
-            let mut cursor = view.try_range(level_prefix(0)..level_prefix(1))?;
-            let mut n = 0;
-            while let Some((k, v)) = cursor.try_step_next()? {
-                checked_level_row::<S>(k, v)?;
-                n += 1;
-            }
-            n
-        } else {
-            0
-        };
+        // Validate every level-0 row on every reopen, whether or not upper
+        // tiers exist. Only a tierless index needs the exact row count for
+        // its growth gate.
+        let mut cursor = view.try_range(level_prefix(0)..level_prefix(1))?;
+        let mut level0_rows = 0;
+        while let Some((k, v)) = cursor.try_step_next()? {
+            checked_level_row::<S>(k, v)?;
+            level0_rows += 1;
+        }
+        let slot_rows = if levels.is_empty() { level0_rows } else { 0 };
         Ok((total_cache, generation, levels, slot_rows))
     }
 
@@ -497,6 +521,54 @@ where
                 let _ = store.batch_wiped().commit();
                 Err(err)
             }
+        }
+    }
+
+    /// Returns the storage slot of the first entry row at or after `floor`.
+    ///
+    /// Entry rows sort by tag byte and then by the lexicographically ordered
+    /// slot bytes, so the first row in the entry-only range starting at
+    /// `floor` belongs to the smallest occupied slot at or after `floor`.
+    fn first_entry_slot_at_or_after(&self, floor: S) -> Result<Option<S>> {
+        let mut start = Vec::with_capacity(1 + S::Bytes::LEN);
+        start.push(TAG_ENTRY);
+        start.extend_from_slice(floor.to_bytes().as_ref());
+        let mut cursor = self
+            .store
+            .try_range(start.as_slice()..[TAG_LEVEL].as_slice())?;
+        let Some((entry_key, _)) = cursor.try_step_next()? else {
+            return Ok(None);
+        };
+        let slot_bytes =
+            entry_key
+                .get(1..1 + S::Bytes::LEN)
+                .ok_or_else(|| VsdbError::Corrupt {
+                    detail: "invalid SlotDex entry key width".into(),
+                })?;
+        let mut bytes = S::Bytes::zeroed();
+        bytes.as_mut().copy_from_slice(slot_bytes);
+        Ok(Some(S::from_bytes(bytes)?))
+    }
+
+    /// An absent level-0 row is only valid for an empty slot. A slot that
+    /// still holds entries but lost its count row disagrees with itself.
+    fn require_absent_row_for_empty_slot(&self, slot: S) -> Result<()> {
+        if self.first_entry_slot_at_or_after(slot)? == Some(slot) {
+            return Err(VsdbError::Corrupt {
+                detail: "missing SlotDex level-0 count".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The starting count for a bucket missing from the cache: zero when the
+    /// bucket is genuinely empty, `Corrupt` when entries already live in it.
+    fn absent_bucket_base(&self, floor: S, stride: Option<S>) -> Result<EntryCnt> {
+        match self.first_entry_slot_at_or_after(floor)? {
+            Some(first) if aligned(first, stride) == floor => Err(VsdbError::Corrupt {
+                detail: "missing SlotDex tier bucket".into(),
+            }),
+            _ => Ok(0),
         }
     }
 
@@ -581,53 +653,76 @@ where
         }
 
         let mut staged = StagedRows::new();
-        let grown = self.stage_level_growth(&mut staged)?;
+        let mut grown = self.stage_level_growth(&mut staged)?;
 
         staged.put(ekey, vec![]);
-        let slot_cnt = try_slot_entry_cnt(&self.store, slot)?;
-        staged.put(level_key(0, &slot), encode_cnt(slot_cnt + 1).to_vec());
+        let slot_cnt = match try_slot_entry_cnt(&self.store, slot)? {
+            Some(cnt) => cnt,
+            None => {
+                self.require_absent_row_for_empty_slot(slot)?;
+                0
+            }
+        };
+        let next_slot_cnt = checked_increment(slot_cnt, "level-0 count")?;
+        staged.put(level_key(0, &slot), encode_cnt(next_slot_cnt).to_vec());
 
         // Bucket increments for every level, including a just-staged one.
+        // Each post-mutation count is computed once, before publication, and
+        // then used for both the persisted row and the cache.
         let mut bumps: Vec<(usize, S, EntryCnt)> = Vec::with_capacity(self.levels.len());
         for (i, lv) in self.levels.iter().enumerate() {
             let floor = aligned(slot, lv.floor_base);
-            let base = lv.buckets.get(&floor).copied().unwrap_or(0);
-            staged.put(
-                level_key(i as u8 + 1, &floor),
-                encode_cnt(base + 1).to_vec(),
-            );
-            bumps.push((i, floor, base + 1));
+            let base = match lv.buckets.get(&floor) {
+                Some(&cnt) => cnt,
+                None => self.absent_bucket_base(floor, lv.floor_base)?,
+            };
+            let next = checked_increment(base, "tier bucket")?;
+            staged.put(level_key(i as u8 + 1, &floor), encode_cnt(next).to_vec());
+            bumps.push((i, floor, next));
         }
-        if let Some(grown) = grown.as_ref() {
-            let floor = aligned(slot, grown.floor_base);
-            let base = grown.buckets.get(&floor).copied().unwrap_or(0);
-            staged.put(
-                level_key(self.levels.len() as u8 + 1, &floor),
-                encode_cnt(base + 1).to_vec(),
-            );
-        }
+        let grown_bump = match grown.as_ref() {
+            Some(grown) => {
+                let floor = aligned(slot, grown.floor_base);
+                let base = match grown.buckets.get(&floor) {
+                    Some(&cnt) => cnt,
+                    None => self.absent_bucket_base(floor, grown.floor_base)?,
+                };
+                let next = checked_increment(base, "tier bucket")?;
+                staged.put(
+                    level_key(self.levels.len() as u8 + 1, &floor),
+                    encode_cnt(next).to_vec(),
+                );
+                Some((floor, next))
+            }
+            None => None,
+        };
 
+        let next_total = checked_increment(self.total_cache, "total")?;
+        let next_slot_rows = if slot_cnt == 0 {
+            Some(checked_increment(self.slot_rows, "level-0 row count")?)
+        } else {
+            None
+        };
         let generation = self.next_generation()?;
         staged.put(
             TOTAL_KEY.to_vec(),
-            total_record(self.total_cache + 1, generation).to_vec(),
+            total_record(next_total, generation).to_vec(),
         );
         staged.commit(&mut self.store)?;
         self.generation = generation;
 
         // Disk state is committed; now apply the same changes to the caches.
-        if let Some(mut grown) = grown {
-            let floor = aligned(slot, grown.floor_base);
-            *grown.buckets.entry(floor).or_insert(0) += 1;
+        if let (Some(mut grown), Some((floor, next))) = (grown.take(), grown_bump) {
+            grown.buckets.insert(floor, next);
             self.levels.push(grown);
         }
         for (i, floor, v) in bumps {
             self.levels[i].buckets.insert(floor, v);
         }
-        if 0 == slot_cnt {
-            self.slot_rows += 1;
+        if let Some(slot_rows) = next_slot_rows {
+            self.slot_rows = slot_rows;
         }
-        self.total_cache += 1;
+        self.total_cache = next_total;
 
         Ok(())
     }
@@ -679,9 +774,15 @@ where
 
             // Materialize pending level-0 updates before the one-shot 0 -> 1
             // promotion scan so earlier keys in this batch are included.
+            let observed_slot_rows = self
+                .slot_rows
+                .checked_add(pending_slot_rows)
+                .ok_or_else(|| VsdbError::Corrupt {
+                    detail: "SlotDex row count overflow".into(),
+                })?;
             if self.levels.is_empty()
                 && grown.is_empty()
-                && self.slot_rows + pending_slot_rows > u64::from(self.tier_capacity)
+                && observed_slot_rows > u64::from(self.tier_capacity)
             {
                 for (&s, &cnt) in &l0_bumps {
                     staged.put(level_key(0, &s), encode_cnt(cnt).to_vec());
@@ -705,14 +806,21 @@ where
             let slot_cnt = match l0_bumps.entry(slot) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let prev = try_slot_entry_cnt(&self.store, slot)?;
+                    let prev = match try_slot_entry_cnt(&self.store, slot)? {
+                        Some(cnt) => cnt,
+                        None => {
+                            self.require_absent_row_for_empty_slot(slot)?;
+                            0
+                        }
+                    };
                     if prev == 0 {
-                        pending_slot_rows += 1;
+                        pending_slot_rows =
+                            checked_increment(pending_slot_rows, "level-0 row count")?;
                     }
                     entry.insert(prev)
                 }
             };
-            *slot_cnt += 1;
+            *slot_cnt = checked_increment(*slot_cnt, "level-0 count")?;
 
             for (i, lv) in self
                 .levels
@@ -723,15 +831,25 @@ where
             {
                 let (floor_base, buckets) = lv;
                 let floor = aligned(slot, *floor_base);
-                let v = bumps.entry((i, floor)).or_insert_with(|| {
-                    buckets.get(&floor).copied().unwrap_or_else(|| {
-                        pending_new_floors[i] += 1;
-                        0
-                    })
-                });
-                *v += 1;
+                let v = match bumps.entry((i, floor)) {
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        entry.into_mut()
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let base = match buckets.get(&floor) {
+                            Some(&cnt) => cnt,
+                            None => {
+                                self.absent_bucket_base(floor, *floor_base)?;
+                                pending_new_floors[i] += 1;
+                                0
+                            }
+                        };
+                        entry.insert(base)
+                    }
+                };
+                *v = checked_increment(*v, "tier bucket")?;
             }
-            total_added += 1;
+            total_added = checked_increment(total_added, "total")?;
         }
 
         if 0 == total_added {
@@ -745,10 +863,21 @@ where
             staged.put(level_key(i as u8 + 1, &floor), encode_cnt(cnt).to_vec());
         }
 
+        let next_total = self.total_cache.checked_add(total_added).ok_or_else(|| {
+            VsdbError::Corrupt {
+                detail: "SlotDex total overflow".into(),
+            }
+        })?;
+        let next_slot_rows =
+            self.slot_rows
+                .checked_add(pending_slot_rows)
+                .ok_or_else(|| VsdbError::Corrupt {
+                    detail: "SlotDex row count overflow".into(),
+                })?;
         let generation = self.next_generation()?;
         staged.put(
             TOTAL_KEY.to_vec(),
-            total_record(self.total_cache + total_added, generation).to_vec(),
+            total_record(next_total, generation).to_vec(),
         );
         staged.commit(&mut self.store)?;
         self.generation = generation;
@@ -757,8 +886,8 @@ where
         for ((i, floor), v) in bumps {
             self.levels[i].buckets.insert(floor, v);
         }
-        self.slot_rows += pending_slot_rows;
-        self.total_cache += total_added;
+        self.slot_rows = next_slot_rows;
+        self.total_cache = next_total;
 
         Ok(())
     }
@@ -797,26 +926,49 @@ where
             kept -= 1;
         }
 
-        let slot_cnt = try_slot_entry_cnt(&self.store, slot)?;
-        if slot_cnt <= 1 {
+        // A live entry requires a positive level-0 count. An absent row here
+        // means the entry and its counts disagree.
+        let slot_cnt = try_slot_entry_cnt(&self.store, slot)?.ok_or_else(|| {
+            VsdbError::Corrupt {
+                detail: "missing SlotDex level-0 count".into(),
+            }
+        })?;
+        if slot_cnt == 1 {
             staged.del(level_key(0, &slot));
         } else {
-            staged.put(level_key(0, &slot), encode_cnt(slot_cnt - 1).to_vec());
+            staged.put(
+                level_key(0, &slot),
+                encode_cnt(checked_decrement(slot_cnt, "level-0 count")?).to_vec(),
+            );
         }
 
         let mut decs: Vec<(usize, S, Option<EntryCnt>)> = Vec::with_capacity(kept);
-        for (i, lv) in self.levels.iter().take(kept).enumerate() {
+        for (i, lv) in self.levels.iter().enumerate() {
             let floor = aligned(slot, lv.floor_base);
-            let cnt = match lv.buckets.get(&floor).copied() {
-                Some(n) => n,
-                None => continue,
-            };
+            // Every live entry has a bucket row at every tier, including a
+            // degenerate top tier this removal is about to drop. A missing
+            // one means the tiers disagree with the entries, so the removal
+            // must not publish a count no row can hold even when the
+            // shrink stage deletes the whole tier.
+            let cnt =
+                lv.buckets
+                    .get(&floor)
+                    .copied()
+                    .ok_or_else(|| VsdbError::Corrupt {
+                        detail: "missing SlotDex tier bucket".into(),
+                    })?;
+            if i >= kept {
+                // The shrink stage already staged every row of this tier for
+                // deletion; only the presence check above applies here.
+                continue;
+            }
             if cnt <= 1 {
                 staged.del(level_key(i as u8 + 1, &floor));
                 decs.push((i, floor, None));
             } else {
-                staged.put(level_key(i as u8 + 1, &floor), encode_cnt(cnt - 1).to_vec());
-                decs.push((i, floor, Some(cnt - 1)));
+                let next = checked_decrement(cnt, "tier bucket")?;
+                staged.put(level_key(i as u8 + 1, &floor), encode_cnt(next).to_vec());
+                decs.push((i, floor, Some(next)));
             }
         }
 
@@ -826,17 +978,18 @@ where
             let mut n: EntryCnt = 0;
             while let Some((rk, rv)) = scan.try_next()? {
                 checked_level_row::<S>(&rk, &rv)?;
-                n += 1;
+                n = checked_increment(n, "level-0 row count")?;
             }
             Some(n)
         } else {
             None
         };
 
+        let next_total = checked_decrement(self.total_cache, "total")?;
         let generation = self.next_generation()?;
         staged.put(
             TOTAL_KEY.to_vec(),
-            total_record(self.total_cache - 1, generation).to_vec(),
+            total_record(next_total, generation).to_vec(),
         );
         staged.commit(&mut self.store)?;
         self.generation = generation;
@@ -854,11 +1007,11 @@ where
         }
         if let Some(slot_rows) = reseeded_slot_rows {
             self.slot_rows = slot_rows;
-        } else if slot_cnt <= 1 {
+        } else if slot_cnt == 1 {
             // This remove deleted the slot's level-0 row.
             self.slot_rows = self.slot_rows.saturating_sub(1);
         }
-        self.total_cache = self.total_cache.saturating_sub(1);
+        self.total_cache = next_total;
         Ok(())
     }
 
@@ -917,11 +1070,17 @@ where
     ) -> Result<Option<Level<S>>> {
         let n = self.levels.len() + grown.len();
         let top = grown.last().or_else(|| self.levels.last());
+        let overflow = || VsdbError::Corrupt {
+            detail: "SlotDex tier row count overflow".into(),
+        };
         let rows = if let Some(top) = top {
-            top.buckets.len() as u64
-                + pending_new_floors.get(n - 1).copied().unwrap_or(0) as u64
+            (top.buckets.len() as u64)
+                .checked_add(pending_new_floors.get(n - 1).copied().unwrap_or(0) as u64)
+                .ok_or_else(overflow)?
         } else {
-            self.slot_rows + pending_slot_rows
+            self.slot_rows
+                .checked_add(pending_slot_rows)
+                .ok_or_else(overflow)?
         };
         if rows <= u64::from(self.tier_capacity) {
             return Ok(None);
@@ -942,7 +1101,10 @@ where
             }
             for (slot, cnt) in view {
                 let floor = aligned(slot, newtop.floor_base);
-                *newtop.buckets.entry(floor).or_insert(0) += cnt;
+                let total = newtop.buckets.entry(floor).or_insert(0);
+                *total = total.checked_add(cnt).ok_or_else(|| VsdbError::Corrupt {
+                    detail: "SlotDex tier bucket overflow".into(),
+                })?;
             }
         } else {
             // No tiers yet: build from the merged (committed ⊕ staged)
@@ -951,7 +1113,10 @@ where
             while let Some((rk, rv)) = scan.try_next()? {
                 let (slot, cnt) = checked_level_row::<S>(&rk, &rv)?;
                 let floor = aligned(slot, newtop.floor_base);
-                *newtop.buckets.entry(floor).or_insert(0) += cnt;
+                let total = newtop.buckets.entry(floor).or_insert(0);
+                *total = total.checked_add(cnt).ok_or_else(|| VsdbError::Corrupt {
+                    detail: "SlotDex tier bucket overflow".into(),
+                })?;
             }
         }
 

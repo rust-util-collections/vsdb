@@ -64,11 +64,16 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
         key.with_encoded_key(|k| self.inner.get_mut(k))
     }
     /// Edits a local override and reports encoding or storage errors.
+    ///
+    /// Write capability is checked before the key codec runs, so a read-only
+    /// handle rejects the update without encoding the key or evaluating the
+    /// edit callback.
     pub fn update<R>(
         &mut self,
         key: &K,
         edit: impl FnOnce(&mut V) -> R,
     ) -> Result<Option<R>> {
+        crate::common::ensure_writable(&self.namespace(), "value update")?;
         key.try_with_encoded_key(|k| self.inner.update(k, edit))
     }
     /// Stores an override on this node.
@@ -88,14 +93,20 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
         self.inner.instance_id()
     }
     /// Saves a typed handle naming this node.
+    ///
+    /// One node can be saved through several handle views. The first save
+    /// keeps the primary metadata path; a later view of the same node writes
+    /// a type-tagged sidecar so each view remains restorable. Once this view
+    /// has a sidecar, every later save of it rewrites that sidecar, so a
+    /// repeat save repairs the file that restoring the view selects.
     pub fn save_meta(&self) -> Result<InstanceId> {
         let id = self.instance_id();
-        crate::common::save_instance_meta(id, self)?;
+        crate::common::save_typed_instance_meta(id, self)?;
         Ok(id)
     }
     /// Opens a saved typed handle.
     pub fn from_meta(id: impl Into<InstanceId>) -> Result<Self> {
-        crate::common::load_instance_meta_checked(
+        crate::common::load_typed_instance_meta_checked(
             id.into(),
             |frame| {
                 DagMapRaw::from_frame(frame).map(|inner| {

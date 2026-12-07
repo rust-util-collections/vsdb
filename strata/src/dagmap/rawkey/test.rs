@@ -207,3 +207,26 @@ fn test_meta_with_parent_child() {
     assert_eq!(restored.get("ck").unwrap(), s!("cv"));
     assert_eq!(restored.get("pk").unwrap(), s!("pv"));
 }
+
+/// Saving the raw view first and the keyed view of the same node second must
+/// keep both restorable: the first save owns the primary path and the second
+/// writes a type-tagged sidecar instead of replacing it.
+#[test]
+fn reverse_order_saves_keep_every_view_restorable() {
+    let mut keyed = DagMapRawKey::<u64>::new(None);
+    keyed.insert(b"k", &7u64);
+    let raw = keyed.into_inner();
+    let id = raw.save_meta().unwrap();
+    let keyed: DagMapRawKey<u64> = DagMapRawKey {
+        inner: raw,
+        _p: std::marker::PhantomData,
+    };
+    assert_eq!(keyed.save_meta().unwrap(), id);
+    drop(keyed);
+
+    assert_eq!(DagMapRaw::from_meta(id).unwrap().get(b"k"), Some(vec![7u8]));
+    assert_eq!(
+        DagMapRawKey::<u64>::from_meta(id).unwrap().get(b"k"),
+        Some(7)
+    );
+}

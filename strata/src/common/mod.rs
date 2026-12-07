@@ -21,7 +21,18 @@ use vsdb_core::MapxRaw;
 
 use error::{Result, VsdbError};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{any::type_name, fs, path::Path, thread};
+use std::{
+    any::type_name,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    thread,
+};
+
+/// Serializes the save path choice for typed handles. Two views of one node
+/// share a primary metadata path, so choosing the path and publishing the
+/// file must not interleave.
+static META_SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 const PREFIX_FRAME_MAGIC: &[u8; 8] = b"VSTYPE04";
 
@@ -187,6 +198,92 @@ pub fn save_instance_meta(id: InstanceId, value: &impl Serialize) -> Result<()> 
     let bytes = postcard::to_allocvec(value)?;
     atomic_write_file(&path, &bytes)?;
     Ok(())
+}
+
+/// Type-tagged sidecar path for one saved handle type. The primary path
+/// keeps the first saved view for compatibility with earlier releases.
+pub(crate) fn typed_meta_path<T: ?Sized>(primary: &Path) -> PathBuf {
+    primary.with_extension(format!("view-{:016x}", type_tag::<T>()))
+}
+
+/// Saves a typed handle while preserving one metadata file per saved view
+/// type. The first save for a node keeps the primary path; a later save
+/// whose encoding differs (another collection view of the same node) writes
+/// a type-tagged sidecar instead of overwriting that view. Once a view's
+/// sidecar exists, every later save of that view rewrites the sidecar —
+/// never the primary — so a repeat save also repairs a sidecar that the
+/// loader selects and a damaged one cannot leave the view unrestorable.
+pub(crate) fn save_typed_instance_meta<T: Serialize>(
+    id: InstanceId,
+    value: &T,
+) -> Result<()> {
+    let ns = Namespace::open(id.ns.unwrap_or(DEFAULT_NS_ID))?;
+    ensure_writable(&ns, "metadata save")?;
+    let primary = ns.meta_path(id.map_id);
+    let bytes = postcard::to_allocvec(value)?;
+    // The guard covers the write as well as the read/compare/choose step:
+    // two first saves of different views must not both observe a missing
+    // primary, both pick it, and overwrite one another.
+    let _guard = META_SAVE_LOCK.lock();
+    let sidecar = typed_meta_path::<T>(&primary);
+    let sidecar_exists = match fs::metadata(&sidecar) {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    // An existing sidecar is the file the loader for this view selects, so
+    // write there even when the primary already holds identical bytes.
+    let path = if sidecar_exists {
+        sidecar
+    } else {
+        match fs::read(&primary) {
+            Ok(saved) if saved != bytes => sidecar,
+            Ok(_) => primary,
+            Err(err) if err.kind() == ErrorKind::NotFound => primary,
+            Err(err) => return Err(err.into()),
+        }
+    };
+    create_dir_all_durable(path.parent().expect("has parent"))?;
+    atomic_write_file(&path, &bytes)?;
+    Ok(())
+}
+
+/// Typed-handle counterpart of [`load_instance_meta_checked`]. A
+/// type-tagged sidecar is preferred; when it is absent the primary file is
+/// read, so first-save and legacy primary-only metadata still restores. The
+/// requested handle type, strict EOF, namespace and map ID are all enforced
+/// before the frame is opened.
+pub(crate) fn load_typed_instance_meta_checked<T>(
+    id: InstanceId,
+    open: impl FnOnce(PrefixFrame<'_>) -> Result<T>,
+    instance_id: impl FnOnce(&T) -> InstanceId,
+) -> Result<T> {
+    let id = InstanceId::new(id.map_id, id.ns.unwrap_or(DEFAULT_NS_ID));
+    let ns = Namespace::open(id.ns.unwrap_or(DEFAULT_NS_ID))?;
+    let primary = ns.meta_path(id.map_id);
+    let typed = typed_meta_path::<T>(&primary);
+    let bytes = match fs::read(&typed) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => fs::read(&primary)?,
+        Err(err) => return Err(err.into()),
+    };
+    let (raw_frame, rest): (&[u8], _) = postcard::take_from_bytes(&bytes)?;
+    if !rest.is_empty() {
+        return Err(VsdbError::Decode {
+            detail: "trailing bytes in instance metadata".into(),
+        });
+    }
+    let frame = frame::parse_prefix_handle_checked::<T>(raw_frame, Some(id))?;
+    let value = open(frame)?;
+    let found = instance_id(&value);
+    if found != id {
+        return Err(error::VsdbError::Decode {
+            detail: format!(
+                "metadata identity mismatch: requested {id}, payload names {found}"
+            ),
+        });
+    }
+    Ok(value)
 }
 
 /// Reads the meta file for `id` and deserializes it as `T`.

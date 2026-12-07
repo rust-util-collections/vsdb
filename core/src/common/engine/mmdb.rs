@@ -415,9 +415,11 @@ impl MmDB {
     /// Property names are mmdb's `DB::get_property` names; `None` marks
     /// a name unknown to the engine. Per-shard cache telemetry stays
     /// meaningful under the engine-level cache pool: hit/miss counters
-    /// are counted per shard at the read site, while
-    /// `"block-cache-usage"` reports the pool-wide total from every
-    /// shard (all shards of one engine share one pool by design).
+    /// are counted per shard at the read site, while `"block-cache-usage"`
+    /// reports the shared evictable entries of the pool (across both
+    /// stores and every member) plus the queried shard's pinned entries.
+    /// All shards of one engine share one pool by design, so the evictable
+    /// part is common to every shard and only the pin count differs.
     pub(crate) fn shard_properties(&self, name: &str) -> Vec<Option<String>> {
         self.dbs.iter().map(|db| db.get_property(name)).collect()
     }

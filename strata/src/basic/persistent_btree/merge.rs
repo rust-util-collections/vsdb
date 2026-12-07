@@ -242,9 +242,9 @@ impl PersistentBTree {
         }
         let mut underfull = keys.len() < MIN_KEYS;
         let mut change = if keys.len() > MAX_KEYS {
-            self.split_leaf(keys, values)
+            self.split_leaf(keys, values)?
         } else {
-            InsertResult::Updated(self.alloc(&Node::Leaf { keys, values }))
+            InsertResult::Updated(self.alloc(&Node::Leaf { keys, values })?)
         };
         while let Some((mut keys, mut children, ci)) = path.pop() {
             match change {
@@ -271,9 +271,9 @@ impl PersistentBTree {
             }
             underfull = false;
             change = if keys.len() > MAX_KEYS {
-                self.split_internal(keys, children)
+                self.split_internal(keys, children)?
             } else {
-                InsertResult::Updated(self.alloc(&Node::Internal { keys, children }))
+                InsertResult::Updated(self.alloc(&Node::Internal { keys, children })?)
             };
         }
         match change {
@@ -283,7 +283,7 @@ impl PersistentBTree {
                 Ok(self.alloc(&Node::Internal {
                     keys: vec![sep],
                     children: vec![left, right],
-                }))
+                })?)
             }
             InsertResult::Unchanged => unreachable!(),
         }

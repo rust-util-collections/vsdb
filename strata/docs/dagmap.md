@@ -45,3 +45,21 @@ independent copy of the connected graph, use `clone()`, or use
 `clone_in(&namespace)` for another namespace. The copy preserves each
 parent's child tokens.
 [Co-located writes](../../docs/storage.md#batch-visibility-and-durability)
+
+## Saved handle views
+
+One node can be saved through several views: `DagMapRaw`, `DagMapRawKey<V>` and
+`DagMap<K, V>`. Each view has a distinct typed-handle envelope. The first save
+for a node keeps the primary metadata path; a later view of the same node
+writes a type-tagged sidecar, so all saved views remain restorable by the same
+instance ID. Restoring a view prefers its sidecar and falls back to the primary
+file when that sidecar is absent, which keeps earlier primary-only metadata
+readable. Once a view has a sidecar, saving that view again rewrites the
+sidecar rather than the primary, so repeating a save repairs the file that
+restoring the view selects. The requested type, strict end-of-file, namespace
+and map ID are all checked before the node is opened; a damaged or mismatched
+sidecar is an error, not a silent fallback to another view.
+
+`DagMap<K, V>::update` checks write capability before it encodes the key or
+runs the edit callback. A read-only handle therefore returns
+`VsdbError::ReadOnly` without invoking either.

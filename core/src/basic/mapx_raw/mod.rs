@@ -466,11 +466,13 @@ impl MapxRaw {
     /// # Size limits
     ///
     /// The storage engine validates every write before WAL/memtable
-    /// admission: keys are capped at 8 MiB and whole entries
-    /// (key + value) at ~64 MiB. A direct `insert` treats engine
-    /// rejection as fatal and panics; staging the same entry through
-    /// [`batch`](Self::batch) surfaces the rejection as an
-    /// `Err` from `commit` instead.
+    /// admission: the engine key limit of 8 MiB includes the map's physical
+    /// prefix, so a caller key is capped at 8 MiB minus the prefix, and whole
+    /// entries — the physical prefix plus the user key plus the value — may
+    /// not exceed [`MAX_WRITE_ENTRY_SIZE`](crate::MAX_WRITE_ENTRY_SIZE)
+    /// (~64 MiB). A direct `insert` treats engine rejection as fatal and
+    /// panics; staging the same entry through [`batch`](Self::batch)
+    /// surfaces the rejection as an `Err` from `commit` instead.
     ///
     /// # Panics
     ///
@@ -546,7 +548,10 @@ impl MapxRaw {
     /// Buffered insert/remove operations are applied atomically by
     /// [`MapxRawBatch::commit`], which consumes the batch. Preflight rejection
     /// leaves it unapplied; persistence failures can be ambiguous after
-    /// recovery and must not be retried automatically.
+    /// recovery and must not be retried automatically. On an untouched map
+    /// starting a batch reserves the map's physical prefix through the
+    /// allocator, which can durably extend the process-wide prefix ceiling
+    /// before any edit is staged.
     ///
     /// # Examples
     ///
@@ -726,8 +731,10 @@ impl MapxRawBatch<'_> {
     ///
     /// # Errors
     ///
-    /// Engine-side size rejections (keys over 8 MiB, entries over ~64 MiB)
-    /// and [`VsdbError::ReadOnly`] leave the batch unapplied. Persistence
+    /// Engine-side size rejections (physical keys over 8 MiB, entries whose
+    /// prefix, key and value exceed
+    /// [`MAX_WRITE_ENTRY_SIZE`](crate::MAX_WRITE_ENTRY_SIZE)) and
+    /// [`VsdbError::ReadOnly`] leave the batch unapplied. Persistence
     /// failures can be ambiguous after recovery and must not be retried
     /// automatically.
     #[inline(always)]
@@ -740,7 +747,10 @@ impl MapxRawBatch<'_> {
     /// Unlike `commit` followed by a WAL fence, readers cannot observe this
     /// batch before its synchronization succeeds. This does not force a
     /// memtable flush or create a transaction across collections or shards.
-    /// An empty batch is a no-op, not a fence for previous writes.
+    /// An empty batch submits no shard data write or WAL fence, so it is not
+    /// a fence for previous writes. Starting the batch may already have
+    /// reserved an untouched map's prefix; that no-op guarantee covers the
+    /// commit, not construction.
     ///
     /// # Errors
     ///

@@ -149,7 +149,7 @@ impl PersistentBTree {
 
     fn remove_rec(&mut self, id: NodeId, key: &[u8]) -> Result<RemoveResult> {
         match self.try_node(id)? {
-            Node::Leaf { keys, values } => Ok(self.remove_leaf(keys, values, key)),
+            Node::Leaf { keys, values } => self.remove_leaf(keys, values, key),
             Node::Internal { keys, children } => {
                 self.remove_internal(keys, children, key)
             }
@@ -161,20 +161,20 @@ impl PersistentBTree {
         mut keys: Vec<Vec<u8>>,
         mut values: Vec<LeafVal>,
         key: &[u8],
-    ) -> RemoveResult {
+    ) -> Result<RemoveResult> {
         let idx = match keys.binary_search_by(|k| k.as_slice().cmp(key)) {
             Ok(i) => i,
-            Err(_) => return RemoveResult::NotFound,
+            Err(_) => return Ok(RemoveResult::NotFound),
         };
         keys.remove(idx);
         values.remove(idx);
         let underflow = keys.len() < MIN_KEYS;
-        let nid = self.alloc(&Node::Leaf { keys, values });
-        if underflow {
+        let nid = self.alloc(&Node::Leaf { keys, values })?;
+        Ok(if underflow {
             RemoveResult::Underflow(nid)
         } else {
             RemoveResult::Done(nid)
-        }
+        })
     }
 
     fn remove_internal(
@@ -188,7 +188,7 @@ impl PersistentBTree {
             RemoveResult::NotFound => Ok(RemoveResult::NotFound),
             RemoveResult::Done(nc) => {
                 children[ci] = nc;
-                let nid = self.alloc(&Node::Internal { keys, children });
+                let nid = self.alloc(&Node::Internal { keys, children })?;
                 Ok(RemoveResult::Done(nid))
             }
             RemoveResult::Underflow(nc) => {
@@ -209,7 +209,7 @@ impl PersistentBTree {
         {
             self.borrow_left(left, &mut keys, &mut children, ci)?;
             return Ok(RemoveResult::Done(
-                self.alloc(&Node::Internal { keys, children }),
+                self.alloc(&Node::Internal { keys, children })?,
             ));
         }
         if ci + 1 < children.len()
@@ -217,14 +217,14 @@ impl PersistentBTree {
         {
             self.borrow_right(right, &mut keys, &mut children, ci)?;
             return Ok(RemoveResult::Done(
-                self.alloc(&Node::Internal { keys, children }),
+                self.alloc(&Node::Internal { keys, children })?,
             ));
         }
         // Merge (prefer left).
         let mi = if ci > 0 { ci - 1 } else { ci };
         self.merge_children(&mut keys, &mut children, mi)?;
         let underflow = keys.len() < MIN_KEYS;
-        let nid = self.alloc(&Node::Internal { keys, children });
+        let nid = self.alloc(&Node::Internal { keys, children })?;
         Ok(if underflow {
             RemoveResult::Underflow(nid)
         } else {
@@ -268,11 +268,11 @@ impl PersistentBTree {
                 pc[si] = self.alloc(&Node::Leaf {
                     keys: lk,
                     values: lv,
-                });
+                })?;
                 pc[ci] = self.alloc(&Node::Leaf {
                     keys: ck,
                     values: cv,
-                });
+                })?;
             }
             (
                 Node::Internal {
@@ -290,11 +290,11 @@ impl PersistentBTree {
                 pc[si] = self.alloc(&Node::Internal {
                     keys: lk,
                     children: lc,
-                });
+                })?;
                 pc[ci] = self.alloc(&Node::Internal {
                     keys: ck,
                     children: cc,
-                });
+                })?;
             }
             _ => return Err(mismatched_siblings()),
         }
@@ -332,11 +332,11 @@ impl PersistentBTree {
                 pc[ci] = self.alloc(&Node::Leaf {
                     keys: ck,
                     values: cv,
-                });
+                })?;
                 pc[ri] = self.alloc(&Node::Leaf {
                     keys: rk,
                     values: rv,
-                });
+                })?;
             }
             (
                 Node::Internal {
@@ -354,11 +354,11 @@ impl PersistentBTree {
                 pc[ci] = self.alloc(&Node::Internal {
                     keys: ck,
                     children: cc,
-                });
+                })?;
                 pc[ri] = self.alloc(&Node::Internal {
                     keys: rk,
                     children: rc,
-                });
+                })?;
             }
             _ => return Err(mismatched_siblings()),
         }
@@ -417,7 +417,7 @@ impl PersistentBTree {
             }
             _ => return Err(mismatched_siblings()),
         };
-        pc[idx] = self.alloc(&merged);
+        pc[idx] = self.alloc(&merged)?;
         let discarded = pc.remove(idx + 1);
         let surv = [pc[idx]];
         self.discard_node(old_idx, &surv);
