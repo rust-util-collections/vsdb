@@ -95,25 +95,26 @@ impl StagedRows {
         }
     }
 
-    /// Fallible read-your-writes prefix scan preserving engine storage errors.
-    pub(crate) fn try_scan_prefix<'a>(
+    /// Fallible read-your-writes range scan over `[lo, hi)` preserving engine
+    /// storage errors.
+    pub(crate) fn try_scan_range<'a>(
         &'a self,
         store: &'a MapxRaw,
-        prefix: &[u8],
+        lo: &[u8],
+        hi: Option<&[u8]>,
     ) -> Result<TryMergeScan<'a>> {
-        let lo = prefix.to_vec();
-        let hi = prefix_successor(prefix);
+        let lo = lo.to_vec();
         let disk = if self.wiped {
             None
         } else {
-            let disk_hi = match &hi {
-                Some(h) => Bound::Excluded(h.clone()),
+            let disk_hi = match hi {
+                Some(h) => Bound::Excluded(h.to_vec()),
                 None => Bound::Unbounded,
             };
             Some(store.try_range((Bound::Included(lo.clone()), disk_hi))?)
         };
-        let over_hi = match &hi {
-            Some(h) => Bound::Excluded(h.clone()),
+        let over_hi = match hi {
+            Some(h) => Bound::Excluded(h.to_vec()),
             None => Bound::Unbounded,
         };
         let over = self.rows.range((Bound::Included(lo), over_hi));
@@ -122,6 +123,16 @@ impl StagedRows {
             disk_peek: None,
             over: over.peekable(),
         })
+    }
+
+    /// Fallible read-your-writes prefix scan preserving engine storage errors.
+    pub(crate) fn try_scan_prefix<'a>(
+        &'a self,
+        store: &'a MapxRaw,
+        prefix: &[u8],
+    ) -> Result<TryMergeScan<'a>> {
+        let hi = prefix_successor(prefix);
+        self.try_scan_range(store, prefix, hi.as_deref())
     }
 
     /// Read-your-writes prefix scan: merges the committed rows with the
@@ -358,5 +369,34 @@ mod tests {
         staged.wipe();
         staged.commit(&mut store).unwrap();
         assert_eq!(store.iter().count(), 0);
+    }
+
+    #[test]
+    fn try_scan_range_covers_tag_floor_and_overlay() {
+        let mut store = MapxRaw::new();
+        store.insert([0x01u8], [1u8]);
+        store.insert([0x01u8, 0x00, 0x01], [10u8]);
+        store.insert([0x01u8, 0x00, 0x02], [20u8]);
+        store.insert([0x01u8, 0x01, 0x00], [99u8]);
+
+        let mut staged = StagedRows::new();
+        staged.del(vec![0x01, 0x00, 0x01]);
+        staged.put(vec![0x01, 0x00, 0x03], vec![30]);
+
+        let mut scan = staged
+            .try_scan_range(&store, &[0x01], Some(&[0x01, 0x01]))
+            .unwrap();
+        let mut rows = Vec::new();
+        while let Some(row) = scan.try_next().unwrap() {
+            rows.push(row);
+        }
+        assert_eq!(
+            rows,
+            vec![
+                (vec![0x01], vec![1]),
+                (vec![0x01, 0x00, 0x02], vec![20]),
+                (vec![0x01, 0x00, 0x03], vec![30]),
+            ]
+        );
     }
 }

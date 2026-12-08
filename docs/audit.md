@@ -18,14 +18,6 @@
 
 ---
 
-### [MEDIUM] slotdex: reopen skips a count key truncated to its tag
-- **Where**: `strata/src/slotdex/mod.rs` (`load_cached_state`, `load_levels`)
-- **What**: The level-0 scan starts at `[0x01, 0x00]` and the upper-tier scan starts at `[0x01, 0x01]`. A count key truncated to `[0x01]` sorts before both scans, so it never reaches `checked_level_row`.
-- **Why**: In an index containing only `(7, 42)`, replacing slot 7's level-0 key with `[0x01]` while retaining its count let `SlotDex64::from_meta` succeed. The reopened index reported `total() == 1` and `count(7..=7) == 0`, while ascending iteration over the same slot returned `[42]`. [The reopen contract](../strata/docs/slotdex.md#batch-writes-and-restored-handles) requires `VsdbError::Corrupt` for malformed row widths. The reproduction required an already malformed stored key.
-- **Suggested fix**: Start the level-0 validation scan at `[TAG_LEVEL]`, keeping `level_prefix(1)` as its exclusive upper bound. Extend `restore_rejects_invalid_tier_rows_without_mutating_storage` with the one-byte key and assert that reopen rejects it without rewriting it. Valid persisted rows need no migration.
-
----
-
 ## Won't Fix
 
 ### [MEDIUM] dagmap: an unmarked fold left by earlier releases without children is undetectable

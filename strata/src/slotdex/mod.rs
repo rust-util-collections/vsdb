@@ -440,9 +440,11 @@ where
         let (total_cache, generation) = try_read_total_view(&view)?;
         let levels = Self::load_levels(&view, tier_capacity)?;
         // Validate every level-0 row on every reopen, whether or not upper
-        // tiers exist. Only a tierless index needs the exact row count for
-        // its growth gate.
-        let mut cursor = view.try_range(level_prefix(0)..level_prefix(1))?;
+        // tiers exist. Starting at `[TAG_LEVEL]` also catches a count key
+        // truncated to its one-byte tag before `[0x01, 0x00]`. Only a tierless
+        // index needs the exact row count for its growth gate.
+        let mut cursor =
+            view.try_range([TAG_LEVEL].as_slice()..level_prefix(1).as_slice())?;
         let mut level0_rows = 0;
         while let Some((k, v)) = cursor.try_step_next()? {
             checked_level_row::<S>(k, v)?;
@@ -974,7 +976,11 @@ where
 
         let had_tiers = !self.levels.is_empty();
         let reseeded_slot_rows = if kept == 0 && had_tiers {
-            let mut scan = staged.try_scan_prefix(&self.store, &level_prefix(0))?;
+            let mut scan = staged.try_scan_range(
+                &self.store,
+                &[TAG_LEVEL],
+                Some(&level_prefix(1)),
+            )?;
             let mut n: EntryCnt = 0;
             while let Some((rk, rv)) = scan.try_next()? {
                 checked_level_row::<S>(&rk, &rv)?;
@@ -1109,7 +1115,11 @@ where
         } else {
             // No tiers yet: build from the merged (committed ⊕ staged)
             // level-0 stream so earlier keys in this batch are included.
-            let mut scan = staged.try_scan_prefix(&self.store, &level_prefix(0))?;
+            let mut scan = staged.try_scan_range(
+                &self.store,
+                &[TAG_LEVEL],
+                Some(&level_prefix(1)),
+            )?;
             while let Some((rk, rv)) = scan.try_next()? {
                 let (slot, cnt) = checked_level_row::<S>(&rk, &rv)?;
                 let floor = aligned(slot, newtop.floor_base);

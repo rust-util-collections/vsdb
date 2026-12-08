@@ -1429,18 +1429,93 @@ fn restore_rejects_invalid_tier_rows_without_mutating_storage() {
             (key.clone(), vec![1]),
             (key.clone(), vec![0; 9]),
             (key[..3].to_vec(), original.clone()),
+            (key[..2].to_vec(), original.clone()),
+            (vec![TAG_LEVEL], original.clone()),
         ] {
             index.store.insert(&k, &v);
+            let snapshot = row_snapshot(&index);
             assert!(matches!(
                 SlotDex64::<u64>::from_meta(id),
                 Err(VsdbError::Corrupt { .. })
             ));
-            assert_eq!(index.store.get(&k), Some(v));
+            assert_eq!(row_snapshot(&index), snapshot);
             index.store.remove(&k);
             index.store.insert(&key, &original);
         }
         assert_eq!(SlotDex64::<u64>::from_meta(id).unwrap().total(), n);
     }
+
+    // Replacing a valid level-0 count key with the one-byte tag key `[TAG_LEVEL]`
+    // must be rejected on metadata restore, serde deserialize, and `clone_in`
+    // without rewriting storage.
+    let mut single = SlotDex64::<u64>::new(2, false).unwrap();
+    single.insert(7, 42).unwrap();
+    let id = single.save_meta().unwrap();
+    let handle = postcard::to_allocvec(&single).unwrap();
+    let l0_key = level_key(0, &7u64);
+    let original = single.store.get(&l0_key).unwrap();
+    single.store.remove(&l0_key);
+    single.store.insert([TAG_LEVEL], &original);
+    let snapshot = row_snapshot(&single);
+    assert!(matches!(
+        SlotDex64::<u64>::from_meta(id),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(postcard::from_bytes::<SlotDex64<u64>>(&handle).is_err());
+    assert!(matches!(
+        single.clone_in(&single.namespace()),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(row_snapshot(&single), snapshot);
+
+    single.store.remove([TAG_LEVEL]);
+    single.store.insert(&l0_key, &original);
+    let reopened = SlotDex64::<u64>::from_meta(id).unwrap();
+    assert_eq!(reopened.total(), 1);
+    assert_eq!(reopened.count(7..=7), 1);
+    assert_eq!(reopened.iter(7..=7, Order::Asc).collect::<Vec<_>>(), [42]);
+
+    // A live open handle also rejects a one-byte `[TAG_LEVEL]` row during
+    // tier-0-to-1 growth and tier-1-to-0 shrink without mutating storage or caches.
+    let mut growing = SlotDex64::<u64>::new(2, false).unwrap();
+    for slot in 0..3u64 {
+        growing.insert(slot, slot).unwrap();
+    }
+    assert!(growing.levels.is_empty());
+    growing.store.insert([TAG_LEVEL], encode_cnt(1));
+    let rows = row_snapshot(&growing);
+    let caches = cache_snapshot(&growing);
+    assert!(matches!(
+        growing.insert(3, 3),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        growing.insert_batch([(3, 3)]),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(row_snapshot(&growing), rows);
+    assert_eq!(cache_snapshot(&growing), caches);
+
+    let mut shrinking = SlotDex64::<u64>::new(2, false).unwrap();
+    for slot in 0..4u64 {
+        shrinking.insert(slot, slot).unwrap();
+    }
+    assert_eq!(shrinking.levels.len(), 1);
+    // Drop bucket [2, 3] so the remaining tier has a single bucket and the next
+    // removal triggers the shrink-to-tierless level-0 re-seed scan.
+    shrinking.remove(2, &2).unwrap();
+    shrinking.remove(3, &3).unwrap();
+    assert_eq!(shrinking.levels.len(), 1);
+    assert_eq!(shrinking.levels[0].buckets.len(), 1);
+    shrinking.store.insert([TAG_LEVEL], encode_cnt(1));
+    let rows = row_snapshot(&shrinking);
+    let caches = cache_snapshot(&shrinking);
+    assert!(matches!(
+        shrinking.remove(0, &0),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(row_snapshot(&shrinking), rows);
+    assert_eq!(cache_snapshot(&shrinking), caches);
 }
 
 #[test]
