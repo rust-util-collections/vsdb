@@ -6,6 +6,16 @@ Compiler requirements below are historical release notes. Current development
 uses the host's installed Rust toolchain, without a declared compatible version
 range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain).
 
+## [v19.0.9]
+
+Existing v19 stores open in place.
+
+### Fixed
+
+- `VecDex::insert_batch` now deduplicates input keys by index without retaining encoded key copies across chunks, bounding preprocessing memory with respect to encoded key size while preserving last-occurrence semantics and preflight error ordering.
+- `SlotDex` now scans level-0 count rows starting at `[0x01]` on reopen, `clone_in`, tier growth, and tier shrink so a count key truncated to its one-byte tag is rejected with `VsdbError::Corrupt`.
+- `Makefile` `test` and `bench` recipes now raise the soft file-descriptor limit for parallel MMDB runs on macOS and accept GNU Make 3.81 dry-run indentation in `check-make-isolation`.
+
 ## [v19.0.8]
 
 Existing v19 stores open in place.
