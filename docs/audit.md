@@ -10,7 +10,19 @@
 
 ## Open
 
-*None.*
+### [HIGH] vecdex: batch deduplication retains every encoded key before chunking
+- **Where**: `strata/src/vecdex/mod.rs` (`VecDex::insert_batch`)
+- **What**: The reverse deduplication pass keeps one encoded copy of every distinct key in `seen` and another in `dedup` before processing the first 64-key chunk. Its memory grows with the entire input's encoded keys, not the chunk size.
+- **Why**: Large batches can exhaust memory and abort before publishing any chunk, even when the input slice itself fits. In an isolated allocation test, 32,768 distinct 1 KiB keys caused 70,055,952 bytes of additional peak allocations for 33,554,432 bytes of input keys; an injected encoding error stopped the test immediately before the first chunk. Exhaustion at larger sizes is traced, not reproduced.
+- **Suggested fix**: Bound preprocessing memory while preserving last-occurrence semantics and existing error ordering, or provide an explicitly bounded alternative. Add allocation and cross-chunk duplicate-key regression tests.
+
+---
+
+### [MEDIUM] slotdex: reopen skips a count key truncated to its tag
+- **Where**: `strata/src/slotdex/mod.rs` (`load_cached_state`, `load_levels`)
+- **What**: The level-0 scan starts at `[0x01, 0x00]` and the upper-tier scan starts at `[0x01, 0x01]`. A count key truncated to `[0x01]` sorts before both scans, so it never reaches `checked_level_row`.
+- **Why**: In an index containing only `(7, 42)`, replacing slot 7's level-0 key with `[0x01]` while retaining its count let `SlotDex64::from_meta` succeed. The reopened index reported `total() == 1` and `count(7..=7) == 0`, while ascending iteration over the same slot returned `[42]`. [The reopen contract](../strata/docs/slotdex.md#batch-writes-and-restored-handles) requires `VsdbError::Corrupt` for malformed row widths. The reproduction required an already malformed stored key.
+- **Suggested fix**: Start the level-0 validation scan at `[TAG_LEVEL]`, keeping `level_prefix(1)` as its exclusive upper bound. Extend `restore_rejects_invalid_tier_rows_without_mutating_storage` with the one-byte key and assert that reopen rejects it without rewriting it. Valid persisted rows need no migration.
 
 ---
 
@@ -56,12 +68,13 @@
   its remove fixture with `discard` inside the per-sample batch loop before
   timing, while `gc_bench` times an already-cleaned graph after warmup.
   `core/benches/units/batch_write.rs` creates a fresh map per iteration and
-  drops it without wiping its rows. Concurrent benches either reuse one map
-  across thread-count runs or create fresh maps per sample without wiping
-  them; fresh maps burn prefixes and leave rows behind. Trie benches rebuild
-  fixtures inside some timed calls. Persisted state can therefore grow during
-  a run even where a timed `clear()` publishes a range wipe.
-- **Reason**: These affect benchmark interpretation and disk usage, not library correctness or durability. Fixing them is a benchmark-tooling overhaul (Criterion `iter_batched` fixtures, per-sample state reset, and bench-owned directory cleanup) that should be validated separately from this correctness pass; the numbers remain comparable within a single run only with that caveat.
+  drops it without wiping its rows. The concurrent write benches drop worker
+  fixtures after timing. `concurrent_independent_writes` and
+  `concurrent_mixed_read_write` reuse maps across thread-count runs;
+  `concurrent_cloned_map_writes` and `concurrent_shadow_hotspot_writes` leave
+  populated prefixes behind after each sample. Trie benches rebuild fixtures
+  inside some timed calls.
+- **Reason**: These affect benchmark interpretation and disk usage. `make bench` removes its scratch directory when the run ends, but later samples still run against the accumulated state. Changing fixture setup and reset would change the workloads and requires separate benchmark validation.
 
 ---
 
