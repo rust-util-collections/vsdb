@@ -10,11 +10,7 @@
 
 ## Open
 
-### [HIGH] vecdex: batch deduplication retains every encoded key before chunking
-- **Where**: `strata/src/vecdex/mod.rs` (`VecDex::insert_batch`)
-- **What**: The reverse deduplication pass keeps one encoded copy of every distinct key in `seen` and another in `dedup` before processing the first 64-key chunk. Its memory grows with the entire input's encoded keys, not the chunk size.
-- **Why**: Large batches can exhaust memory and abort before publishing any chunk, even when the input slice itself fits. In an isolated allocation test, 32,768 distinct 1 KiB keys caused 70,055,952 bytes of additional peak allocations for 33,554,432 bytes of input keys; an injected encoding error stopped the test immediately before the first chunk. Exhaustion at larger sizes is traced, not reproduced.
-- **Suggested fix**: Bound preprocessing memory while preserving last-occurrence semantics and existing error ordering, or provide an explicitly bounded alternative. Add allocation and cross-chunk duplicate-key regression tests.
+*None.*
 
 ---
 

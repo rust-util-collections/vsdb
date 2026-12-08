@@ -79,7 +79,8 @@ use hnsw::{
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::RandomState},
+    hash::BuildHasher,
     marker::PhantomData,
     rc::Rc,
 };
@@ -612,6 +613,104 @@ fn encode_value<T: ValueEnDe>(v: &T) -> Vec<u8> {
     v.encode_value()
 }
 
+/// Tracks distinct keys seen during [`VecDex::insert_batch`]'s reverse
+/// preflight pass without retaining encoded key buffers.
+struct SeenKeys {
+    hashes: Vec<u64>,
+    /// `0` marks an empty slot; `idx + 1` points to `items[idx]`.
+    slots: Vec<usize>,
+    len: usize,
+    hasher: RandomState,
+}
+
+impl SeenKeys {
+    fn new() -> Self {
+        Self {
+            hashes: Vec::new(),
+            slots: Vec::new(),
+            len: 0,
+            hasher: RandomState::new(),
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots
+                .len()
+                .checked_mul(2)
+                .expect("VecDex: batch dedup table capacity overflow")
+        };
+        let mask = new_cap - 1;
+        let mut new_hashes = vec![0u64; new_cap];
+        let mut new_slots = vec![0usize; new_cap];
+        for (&hash, &slot) in self.hashes.iter().zip(&self.slots) {
+            if slot == 0 {
+                continue;
+            }
+            let mut pos = (hash as usize) & mask;
+            while new_slots[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            new_hashes[pos] = hash;
+            new_slots[pos] = slot;
+        }
+        self.hashes = new_hashes;
+        self.slots = new_slots;
+    }
+
+    fn insert_if_unseen<K: KeyEnDe, S>(
+        &mut self,
+        items: &[(K, Vec<S>)],
+        idx: usize,
+        encoded_key: &[u8],
+        collision_scratch: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let hash = self.hasher.hash_one(encoded_key);
+        if self.slots.is_empty() {
+            self.grow();
+            let pos = (hash as usize) & (self.slots.len() - 1);
+            self.hashes[pos] = hash;
+            self.slots[pos] = idx + 1;
+            self.len = 1;
+            return Ok(true);
+        }
+
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == 0 {
+                if self.len + 1 > self.slots.len() - (self.slots.len() >> 2) {
+                    self.grow();
+                    let grown_mask = self.slots.len() - 1;
+                    pos = (hash as usize) & grown_mask;
+                    while self.slots[pos] != 0 {
+                        pos = (pos + 1) & grown_mask;
+                    }
+                }
+                self.hashes[pos] = hash;
+                self.slots[pos] = idx + 1;
+                self.len += 1;
+                return Ok(true);
+            }
+            if self.hashes[pos] == hash {
+                let existing_key = &items[slot - 1].0;
+                if existing_key == &items[idx].0 {
+                    return Ok(false);
+                }
+                collision_scratch.clear();
+                existing_key.encode_key_into(collision_scratch)?;
+                if collision_scratch.as_slice() == encoded_key {
+                    return Ok(false);
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
 /// A persistent, disk-backed approximate nearest-neighbor index
 /// using the HNSW (Hierarchical Navigable Small World) algorithm.
 ///
@@ -1136,6 +1235,8 @@ where
     /// transaction (and thus one atomic engine write batch) each —
     /// amortizing the per-commit cost, which dominates bulk loads.
     ///
+    /// All vectors and key encodings are validated before the first chunk
+    /// commits, while encoded keys are retained only for the active chunk.
     /// Pre-existing keys are removed and reinserted inside their chunk's
     /// atomic transaction, and duplicate keys inside `items` collapse to
     /// the last occurrence.
@@ -1145,47 +1246,83 @@ where
         // at a sane size for arbitrarily large bulk loads.
         const CHUNK: usize = 64;
 
+        if items.is_empty() {
+            return Ok(());
+        }
+
         for (_, vec) in items {
             validate_vector(self.config.dim, vec)?;
         }
 
         // Last occurrence of each key wins (matching the final state of
-        // a serial insert loop), preserving the order of survivors.
-        let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(items.len());
-        let mut dedup: Vec<(Vec<u8>, &[S])> = Vec::with_capacity(items.len());
-        for (key, vec) in items.iter().rev() {
-            let mut encoded_key = Vec::new();
+        // a serial insert loop), preserving the order of survivors without
+        // retaining encoded keys across the input slice.
+        let mut seen = SeenKeys::new();
+        let mut survivors = vec![0u64; items.len().div_ceil(64)];
+        let mut encoded_key = Vec::new();
+        let mut collision_key = Vec::new();
+        for (idx, (key, _)) in items.iter().enumerate().rev() {
+            encoded_key.clear();
             key.encode_key_into(&mut encoded_key)?;
-            if !seen.contains(encoded_key.as_slice()) {
-                seen.insert(encoded_key.clone());
-                dedup.push((encoded_key, vec.as_slice()));
+            if seen.insert_if_unseen(items, idx, &encoded_key, &mut collision_key)? {
+                survivors[idx / 64] |= 1u64 << (idx % 64);
             }
         }
         drop(seen);
-        dedup.reverse();
+        drop(collision_key);
+        drop(encoded_key);
+
+        let mut word_idx = 0usize;
+        let mut word = survivors[0];
+        let mut next_survivor = || -> Option<usize> {
+            while word == 0 {
+                word_idx += 1;
+                word = *survivors.get(word_idx)?;
+            }
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            Some(word_idx * 64 + bit)
+        };
 
         let mut vec_cache = VecCache::new();
-        for chunk in dedup.chunks_mut(CHUNK) {
+        let mut chunk_indices = [0usize; CHUNK];
+        loop {
+            let mut count = 0;
+            while count < CHUNK {
+                let Some(idx) = next_survivor() else {
+                    break;
+                };
+                chunk_indices[count] = idx;
+                count += 1;
+            }
+            if count == 0 {
+                break;
+            }
             let mut txn = Txn::with_cache(
                 &self.store,
                 GraphState::try_read(&self.store)?,
                 self.config.dim,
                 vec_cache,
             );
-            for (encoded_key, vec) in chunk {
-                let encoded_key = std::mem::take(encoded_key);
-                Self::stage_remove(&self.metric, &mut txn, &self.config, &encoded_key)?;
+            for &idx in &chunk_indices[..count] {
+                let (key, vec) = &items[idx];
+                let mut key_bytes = Vec::new();
+                key.encode_key_into(&mut key_bytes)?;
+                Self::stage_remove(&self.metric, &mut txn, &self.config, &key_bytes)?;
                 Self::stage_insert(
                     &self.metric,
                     &mut txn,
                     &self.config,
-                    encoded_key,
+                    key_bytes,
                     vec,
                 )?;
             }
             let (rows, next_cache) = txn.finish_with_cache();
             rows.commit(&mut self.store)?;
             vec_cache = next_cache;
+            if count < CHUNK {
+                break;
+            }
         }
         Ok(())
     }

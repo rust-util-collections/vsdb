@@ -38,8 +38,9 @@ fn main() -> vsdb::Result<()> {
 ### Batch writes and recovery
 
 Vectors and queries must have the configured dimension and contain only
-finite components. `insert_batch` validates all input vectors first, keeps
-the last occurrence of each key and publishes up to 64 surviving keys per
+finite components. `insert_batch` validates all input vectors and key
+encodings first, keeps the last occurrence of each key without retaining
+encoded keys across chunks, and publishes up to 64 surviving keys per
 shard batch. If a later chunk fails, earlier successful chunks remain
 committed. For power-loss durability after successful writes, call
 `index.namespace().try_sync_wal()`. [WAL fences and error outcomes](../../docs/storage.md#batch-visibility-and-durability)

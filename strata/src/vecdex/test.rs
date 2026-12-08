@@ -4054,3 +4054,204 @@ fn restore_decodes_metric_parameters_inside_the_owning_namespace() {
     ns.close().unwrap();
     crate::Namespace::destroy(id).unwrap();
 }
+
+#[test]
+fn insert_batch_deduplicates_across_chunks_and_matches_serial_state() {
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct NonHashKey(u64);
+
+    impl KeyEnDe for NonHashKey {
+        fn encode_key_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+            dst.extend_from_slice(&self.0.to_be_bytes());
+            Ok(())
+        }
+
+        fn decode_key(bytes: &[u8]) -> Result<Self> {
+            let raw: [u8; 8] = bytes.try_into().map_err(|_| VsdbError::Decode {
+                detail: "invalid NonHashKey width".into(),
+            })?;
+            Ok(Self(u64::from_be_bytes(raw)))
+        }
+    }
+
+    let cfg = HnswConfig {
+        dim: 4,
+        m: 6,
+        m_max0: 12,
+        ef_construction: 32,
+        ef_search: 32,
+    };
+    let mut batch_idx = VecDex::<NonHashKey, L2>::new(cfg.clone()).unwrap();
+    let mut serial_idx = VecDex::<NonHashKey, L2>::new(cfg.clone()).unwrap();
+
+    // Pre-populate keys that will be overwritten multiple times across chunks.
+    for k in [0u64, 10, 70, 140] {
+        let v = vec![-(k as f32), 1.0, 2.0, 3.0];
+        batch_idx.insert(&NonHashKey(k), &v).unwrap();
+        serial_idx.insert(&NonHashKey(k), &v).unwrap();
+    }
+
+    // Build > 3 chunks (210 distinct surviving keys) with intra-chunk and
+    // cross-chunk duplicates.
+    let mut items: Vec<(NonHashKey, Vec<f32>)> = Vec::new();
+    for i in 0..210u64 {
+        items.push((NonHashKey(i), vec![i as f32, 0.0, 0.0, 1.0]));
+        if i % 37 == 0 {
+            items.push((NonHashKey(i), vec![i as f32, 10.0, 0.0, 1.0]));
+        }
+    }
+    // Cross-chunk overrides placed after chunk 3.
+    items.push((NonHashKey(0), vec![900.0, 1.0, 2.0, 3.0]));
+    items.push((NonHashKey(10), vec![910.0, 1.0, 2.0, 3.0]));
+    items.push((NonHashKey(63), vec![963.0, 1.0, 2.0, 3.0]));
+    items.push((NonHashKey(64), vec![964.0, 1.0, 2.0, 3.0]));
+    items.push((NonHashKey(128), vec![928.0, 1.0, 2.0, 3.0]));
+
+    batch_idx.insert_batch(&items).unwrap();
+    for (k, v) in &items {
+        serial_idx.insert(k, v).unwrap();
+    }
+
+    assert_bidirectional(&batch_idx);
+    assert_eq!(batch_idx.len(), serial_idx.len());
+    let mut batch_pairs: Vec<_> = batch_idx.iter().collect();
+    let mut serial_pairs: Vec<_> = serial_idx.iter().collect();
+    batch_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    serial_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(batch_pairs, serial_pairs);
+    for (k, v) in &serial_pairs {
+        assert_eq!(batch_idx.get(k).as_ref(), Some(v));
+    }
+    assert_eq!(
+        batch_idx.search(&[900.0, 1.0, 2.0, 3.0], 1).unwrap()[0].0,
+        NonHashKey(0)
+    );
+
+    // All-duplicate batch collapses to a single survivor.
+    let mut single = VecDex::<NonHashKey, L2>::new(cfg).unwrap();
+    let repeated: Vec<(NonHashKey, Vec<f32>)> = (0..150u64)
+        .map(|i| (NonHashKey(42), vec![i as f32, 0.0, 0.0, 0.0]))
+        .collect();
+    single.insert_batch(&repeated).unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(
+        single.get(&NonHashKey(42)),
+        Some(vec![149.0, 0.0, 0.0, 0.0])
+    );
+
+    // Empty batch is a clean no-op.
+    single.insert_batch(&[]).unwrap();
+    assert_eq!(single.len(), 1);
+}
+
+#[test]
+fn insert_batch_preserves_error_ordering_and_partial_chunk_dedup_semantics() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FallibleKey {
+        id: u64,
+        err_msg: Option<&'static str>,
+    }
+
+    impl KeyEnDe for FallibleKey {
+        fn encode_key_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+            if let Some(msg) = self.err_msg {
+                return Err(VsdbError::Other { detail: msg.into() });
+            }
+            dst.extend_from_slice(&self.id.to_be_bytes());
+            Ok(())
+        }
+
+        fn decode_key(bytes: &[u8]) -> Result<Self> {
+            let raw: [u8; 8] = bytes.try_into().map_err(|_| VsdbError::Decode {
+                detail: "invalid FallibleKey width".into(),
+            })?;
+            Ok(Self {
+                id: u64::from_be_bytes(raw),
+                err_msg: None,
+            })
+        }
+    }
+
+    let cfg = HnswConfig {
+        dim: 2,
+        m: 4,
+        m_max0: 8,
+        ef_construction: 16,
+        ef_search: 16,
+    };
+    let mut idx = VecDex::<FallibleKey, L2>::new(cfg.clone()).unwrap();
+
+    // Vector validation runs before key encoding.
+    let bad_vec_and_key = vec![
+        (
+            FallibleKey {
+                id: 1,
+                err_msg: Some("first key error"),
+            },
+            vec![1.0, 2.0],
+        ),
+        (
+            FallibleKey {
+                id: 2,
+                err_msg: None,
+            },
+            vec![1.0],
+        ),
+    ];
+    assert!(matches!(
+        idx.insert_batch(&bad_vec_and_key),
+        Err(VsdbError::DimensionMismatch {
+            expected: 2,
+            found: 1
+        })
+    ));
+    assert!(idx.is_empty());
+
+    // Reverse key-encoding preflight surfaces the last failing key's error
+    // before any earlier chunk commits.
+    let mut two_key_errors: Vec<(FallibleKey, Vec<f32>)> = (0..70u64)
+        .map(|i| {
+            (
+                FallibleKey {
+                    id: i,
+                    err_msg: None,
+                },
+                vec![i as f32, 0.0],
+            )
+        })
+        .collect();
+    two_key_errors[0].0.err_msg = Some("earlier error");
+    two_key_errors[68].0.err_msg = Some("later error");
+    match idx.insert_batch(&two_key_errors) {
+        Err(VsdbError::Other { detail }) => assert_eq!(detail, "later error"),
+        other => panic!("expected later encoding error, got {other:?}"),
+    }
+    assert!(idx.is_empty());
+
+    // Cross-chunk duplicate where chunk 2 fails: key 1 appears at index 0 and
+    // again in chunk 2 alongside pre-existing key 999 whose forward mapping is
+    // corrupted. Chunk 1 commits its 64 surviving keys (2..=65) and never
+    // transiently publishes key 1's superseded early vector.
+    let mut partial = VecDex::<u64, L2>::new(cfg).unwrap();
+    partial.insert(&999, &[500.0, 500.0]).unwrap();
+    partial
+        .store
+        .insert(user_key(&999u64.encode_key()), [1u8, 2, 3]);
+
+    let mut batch: Vec<(u64, Vec<f32>)> = Vec::with_capacity(67);
+    batch.push((1, vec![-1.0, -1.0]));
+    for k in 2..=65u64 {
+        batch.push((k, vec![k as f32, 0.0]));
+    }
+    batch.push((1, vec![100.0, 100.0]));
+    batch.push((999, vec![600.0, 600.0]));
+
+    assert!(matches!(
+        partial.insert_batch(&batch),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(partial.get(&1), None);
+    for k in 2..=65u64 {
+        assert_eq!(partial.get(&k), Some(vec![k as f32, 0.0]));
+    }
+}
