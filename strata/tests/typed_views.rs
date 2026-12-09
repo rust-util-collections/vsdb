@@ -201,10 +201,10 @@ impl vsdb::KeyEnDe for CheckedKey {
 #[test]
 fn fallible_typed_edits_propagate_key_encoding_errors() {
     common::setup();
-    let valid = FailingKey(1);
-    let failing = FailingKey(0xff);
+    let valid = FailingSerde(1);
+    let failing = FailingSerde(0xff);
 
-    let mut map = Mapx::<FailingKey, u32>::new();
+    let mut map = Mapx::<FailingSerde, u32>::new();
     map.insert(&valid, &10);
     assert!(matches!(
         map.update(&failing, |_| panic!("callback must not run")),
@@ -235,7 +235,7 @@ fn fallible_typed_edits_propagate_key_encoding_errors() {
         None
     );
 
-    let mut dag = DagMap::<FailingKey, u32>::new(None);
+    let mut dag = DagMap::<FailingSerde, u32>::new(None);
     dag.insert(&valid, &20);
     assert!(matches!(
         dag.update(&failing, |_| panic!("callback must not run")),
@@ -257,108 +257,85 @@ fn fallible_typed_edits_propagate_key_encoding_errors() {
     ));
 }
 
-/// A serde value whose serialization fails only for the sentinel `0xff`, so
-/// the blanket `ValueEnDe` implementation records a real postcard failure.
+/// Both opt-in codecs propagate a real postcard error for the sentinel byte.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
-struct FailingSerdeValue(u8);
+struct FailingSerde(u8);
 
-impl serde::Serialize for FailingSerdeValue {
+impl serde::Serialize for FailingSerde {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
         if self.0 == 0xff {
             return Err(<S::Error as serde::ser::Error>::custom(
-                "test value serialization rejected",
+                "test serialization rejected",
             ));
         }
         serializer.serialize_u8(self.0)
     }
 }
 
-/// A serde key whose serialization fails only for the sentinel `0xff`, so the
-/// blanket `KeyEnDe` implementation records a real postcard failure.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
-struct FailingSerdeKey(u8);
-
-impl serde::Serialize for FailingSerdeKey {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        if self.0 == 0xff {
-            return Err(<S::Error as serde::ser::Error>::custom(
-                "test key serialization rejected",
-            ));
-        }
-        serializer.serialize_u8(self.0)
-    }
-}
+vsdb::impl_canonical_key!(FailingSerde);
+vsdb::impl_lossless_value!(FailingSerde);
 
 #[test]
 fn infallible_insertion_panics_on_codec_failure() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     common::setup();
-    let mut map = Mapx::<u32, FailingSerdeValue>::new();
-    map.insert(&1, &FailingSerdeValue(1));
+    let mut map = Mapx::<u32, FailingSerde>::new();
+    map.insert(&1, &FailingSerde(1));
     assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            map.insert(&2, &FailingSerdeValue(0xff))
-        }))
-        .is_err()
+        catch_unwind(AssertUnwindSafe(|| { map.insert(&2, &FailingSerde(0xff)) }))
+            .is_err()
     );
-    assert_eq!(map.get(&1), Some(FailingSerdeValue(1)));
+    assert_eq!(map.get(&1), Some(FailingSerde(1)));
     assert!(!map.contains_key(&2));
 
-    let mut ord = MapxOrd::<u32, FailingSerdeValue>::new();
+    let mut ord = MapxOrd::<u32, FailingSerde>::new();
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| { ord.insert(&2, &FailingSerde(0xff)) }))
+            .is_err()
+    );
+
+    let mut raw = MapxOrdRawKey::<FailingSerde>::new();
     assert!(
         catch_unwind(AssertUnwindSafe(|| {
-            ord.insert(&2, &FailingSerdeValue(0xff))
+            raw.insert(b"k", &FailingSerde(0xff))
         }))
         .is_err()
     );
 
-    let mut raw = MapxOrdRawKey::<FailingSerdeValue>::new();
+    let mut dag_raw = DagMapRawKey::<FailingSerde>::new(None);
     assert!(
         catch_unwind(AssertUnwindSafe(|| {
-            raw.insert(b"k", &FailingSerdeValue(0xff))
+            dag_raw.insert(b"k", &FailingSerde(0xff))
         }))
         .is_err()
     );
 
-    let mut dag_raw = DagMapRawKey::<FailingSerdeValue>::new(None);
+    let mut dag = DagMap::<u32, FailingSerde>::new(None);
     assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            dag_raw.insert(b"k", &FailingSerdeValue(0xff))
-        }))
-        .is_err()
-    );
-
-    let mut dag = DagMap::<u32, FailingSerdeValue>::new(None);
-    assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            dag.insert(&1, &FailingSerdeValue(0xff))
-        }))
-        .is_err()
+        catch_unwind(AssertUnwindSafe(|| { dag.insert(&1, &FailingSerde(0xff)) }))
+            .is_err()
     );
 
     assert!(
         catch_unwind(AssertUnwindSafe(|| {
-            Orphan::new(FailingSerdeValue(0xff));
+            Orphan::new(FailingSerde(0xff));
         }))
         .is_err()
     );
 
-    let mut keyed = Mapx::<FailingSerdeKey, u32>::new();
-    keyed.insert(&FailingSerdeKey(1), &1);
+    let mut keyed = Mapx::<FailingSerde, u32>::new();
+    keyed.insert(&FailingSerde(1), &1);
     assert!(
         catch_unwind(AssertUnwindSafe(|| {
-            keyed.insert(&FailingSerdeKey(0xff), &1)
+            keyed.insert(&FailingSerde(0xff), &1)
         }))
         .is_err()
     );
-    assert_eq!(keyed.get(&FailingSerdeKey(1)), Some(1));
+    assert_eq!(keyed.get(&FailingSerde(1)), Some(1));
     // The rejected key was never stored, so only the original row remains.
     // Querying the sentinel would serialize it again and panic, so count the
     // surviving rows instead.
@@ -370,19 +347,15 @@ fn owned_key_view_lookups_panic_on_key_codec_failure() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     common::setup();
-    let mut map = Mapx::<FailingSerdeKey, u32>::new();
-    map.insert(&FailingSerdeKey(1), &10);
+    let mut map = Mapx::<FailingSerde, u32>::new();
+    map.insert(&FailingSerde(1), &10);
     let view = map.read_view();
-    assert_eq!(view.get(&FailingSerdeKey(1)), Some(10));
-    assert!(view.contains_key(&FailingSerdeKey(1)));
+    assert_eq!(view.get(&FailingSerde(1)), Some(10));
+    assert!(view.contains_key(&FailingSerde(1)));
+    assert!(catch_unwind(AssertUnwindSafe(|| view.get(&FailingSerde(0xff)))).is_err());
     assert!(
-        catch_unwind(AssertUnwindSafe(|| view.get(&FailingSerdeKey(0xff)))).is_err()
-    );
-    assert!(
-        catch_unwind(AssertUnwindSafe(
-            || view.contains_key(&FailingSerdeKey(0xff))
-        ))
-        .is_err()
+        catch_unwind(AssertUnwindSafe(|| view.contains_key(&FailingSerde(0xff))))
+            .is_err()
     );
 }
 
@@ -391,8 +364,8 @@ fn guard_write_back_failures_panic_on_drop_and_retain_stored_state() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     common::setup();
-    let mut map = Mapx::<u32, FailingSerdeValue>::new();
-    map.insert(&1, &FailingSerdeValue(3));
+    let mut map = Mapx::<u32, FailingSerde>::new();
+    map.insert(&1, &FailingSerde(3));
 
     // Dirty occupied guard: the drop-driven write-back panics and the
     // previously stored bytes survive.
@@ -401,11 +374,11 @@ fn guard_write_back_failures_panic_on_drop_and_retain_stored_state() {
         guard.0 = 0xff;
     }));
     assert!(dropped.is_err());
-    assert_eq!(map.get(&1), Some(FailingSerdeValue(3)));
+    assert_eq!(map.get(&1), Some(FailingSerde(3)));
 
     // Vacant guard: the failed insert is not published.
     let dropped = catch_unwind(AssertUnwindSafe(|| {
-        drop(map.entry(&9).or_insert(FailingSerdeValue(0xff)));
+        drop(map.entry(&9).or_insert(FailingSerde(0xff)));
     }));
     assert!(dropped.is_err());
     assert!(!map.contains_key(&9));
@@ -413,7 +386,7 @@ fn guard_write_back_failures_panic_on_drop_and_retain_stored_state() {
     // Explicit commit reports the error instead of panicking.
     let error = map
         .entry(&10)
-        .or_insert(FailingSerdeValue(0xff))
+        .or_insert(FailingSerde(0xff))
         .commit()
         .unwrap_err();
     assert!(matches!(error, VsdbError::Encoding(_)));
