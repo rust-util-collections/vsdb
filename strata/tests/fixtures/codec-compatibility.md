@@ -275,8 +275,12 @@ mkdir -p "$SCRATCH"/records
 "$V19" seed-export "$V19_BASE" "$SCRATCH"/records/seed.json
 "$V19" export      "$V19_BASE" "$SCRATCH"/records/seed.json "$SCRATCH"/records/export.json
 
-# Unresolved path collision: exits nonzero and writes nothing.
-"$V20" import "$SCRATCH"/records/export.json "$SCRATCH"/fresh
+# A rejected collision must leave the destination available for a retry.
+if "$V20" import "$SCRATCH"/records/export.json "$SCRATCH"/fresh; then
+  echo "expected the unresolved path collision to be rejected" >&2
+  exit 1
+fi
+test ! -e "$SCRATCH"/fresh || exit 1
 
 # Explicit conflict resolution, then verification.
 "$V20" import        "$SCRATCH"/records/export.json "$SCRATCH"/fresh --resolve-last

@@ -1971,44 +1971,34 @@ fn write_fixture(_output: &Path) -> Result<(), Box<dyn Error>> {
 ////////////////////////////////////////////////////////////////////////////
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = env::args().collect();
-    let mode = args.get(1).ok_or("usage: compat_driver <mode> ...")?;
-    match mode.as_str() {
-        "write-fixture" => write_fixture(Path::new(&args[2])),
-        "populate" => populate(Path::new(&args[2]), Path::new(&args[3])),
-        "open-update" => open_update(Path::new(&args[2]), Path::new(&args[3])),
-        "verify-update" => verify_update(Path::new(&args[2]), Path::new(&args[3])),
-        "reject" => reject_incompatible(Path::new(&args[2]), Path::new(&args[3])),
-        "mutate-control-dag" => mutate_control_dag(Path::new(&args[2]), Path::new(&args[3])),
-        "check-inventory" => {
-            check_inventory(Path::new(&args[2]), Path::new(&args[3]))
+    let mut args = env::args_os().skip(1);
+    let mode = args.next().ok_or("usage: compat_driver <mode> <paths...>")?;
+    let paths: Vec<_> = args.map(std::path::PathBuf::from).collect();
+    match (mode.to_str(), paths.as_slice()) {
+        (Some("write-fixture"), [out]) => write_fixture(out),
+        (Some("populate"), [root, records]) => populate(root, records),
+        (Some("open-update"), [root, records]) => open_update(root, records),
+        (Some("verify-update"), [root, records]) => verify_update(root, records),
+        (Some("reject"), [root, records]) => reject_incompatible(root, records),
+        (Some("mutate-control-dag"), [root, records]) => mutate_control_dag(root, records),
+        (Some("check-inventory"), [root, records]) => check_inventory(root, records),
+        (Some("write-bad-key-handle"), [root, handle, tag]) => {
+            write_bad_key_handle(root, handle, tag)
+        },
+        (Some("reverse-reader"), [handle, root, control]) => reverse_reader(handle, root, control),
+        (Some("seed-export"), [root, records]) => seed_export(root, records),
+        (Some("export"), [root, records, out]) => export_store(root, records, out),
+        (Some("import"), [export, root]) => import_export(export, root, false),
+        (Some("import"), [export, root, flag]) if flag == Path::new("--resolve-last") => {
+            import_export(export, root, true)
         }
-        "write-bad-key-handle" => write_bad_key_handle(
-            Path::new(&args[2]),
-            Path::new(&args[3]),
-            Path::new(&args[4]),
-        ),
-        "reverse-reader" => reverse_reader(
-            Path::new(&args[2]),
-            Path::new(&args[3]),
-            Path::new(&args[4]),
-        ),
-        "seed-export" => seed_export(Path::new(&args[2]), Path::new(&args[3])),
-        "export" => export_store(
-            Path::new(&args[2]),
-            Path::new(&args[3]),
-            Path::new(&args[4]),
-        ),
-        "import" => import_export(
-            Path::new(&args[2]),
-            Path::new(&args[3]),
-            args.get(4).is_some_and(|flag| flag == "--resolve-last"),
-        ),
         #[cfg(feature = "v20")]
-        "import-stage" => import_stage(Path::new(&args[2]), Path::new(&args[3]), args.get(4).is_some_and(|flag| flag == "--resolve-last")),
-        "verify-import" => {
-            verify_import(Path::new(&args[2]), Path::new(&args[3]))
+        (Some("import-stage"), [export, root]) => import_stage(export, root, false),
+        #[cfg(feature = "v20")]
+        (Some("import-stage"), [export, root, flag]) if flag == Path::new("--resolve-last") => {
+            import_stage(export, root, true)
         }
-        other => Err(format!("unknown mode {other}").into()),
+        (Some("verify-import"), [export, root]) => verify_import(export, root),
+        _ => Err(format!("invalid arguments for mode {mode:?}; see codec-compatibility.md").into()),
     }
 }
