@@ -16,12 +16,12 @@ pub struct DagMap<K, V> {
     key: PhantomData<K>,
 }
 
-impl<K, V> Serialize for DagMap<K, V> {
+impl<K: KeyEnDe, V: ValueEnDe> Serialize for DagMap<K, V> {
     fn serialize<S: Serializer>(&self, s: S) -> StdResult<S::Ok, S::Error> {
         self.inner.inner.serialize_as::<Self, _>(s)
     }
 }
-impl<'de, K, V> Deserialize<'de> for DagMap<K, V> {
+impl<'de, K: KeyEnDe, V: ValueEnDe> Deserialize<'de> for DagMap<K, V> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> StdResult<Self, D::Error> {
         crate::common::deserialize_prefix_handle::<Self, _, _>(d, |frame| {
             Ok(Self {
@@ -180,6 +180,18 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
         self.inner.is_the_same_instance(&other.inner)
     }
 }
+// A nested DAG handle is a value in its own right. The codec reuses the
+// handle's v19 serialization and namespace-aware restoration.
+impl<K: KeyEnDe, V: ValueEnDe> crate::common::ende::PostcardValueSerde for DagMap<K, V> {}
+impl<K: KeyEnDe, V: ValueEnDe> ValueEnDe for DagMap<K, V> {
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
+    }
+}
+
 impl<K: KeyEnDe, V: ValueEnDe> Clone for DagMap<K, V> {
     fn clone(&self) -> Self {
         self.clone_in(&self.namespace()).expect("DAG deep clone")

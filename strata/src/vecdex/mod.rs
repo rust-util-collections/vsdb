@@ -766,7 +766,11 @@ impl SeenKeys {
                 collision_scratch.clear();
                 existing_key.encode_key_into(collision_scratch)?;
                 if collision_scratch.as_slice() == encoded_key {
-                    return Ok(false);
+                    // Distinct keys must not share encoded bytes: silently
+                    // collapsing them would drop a row. Reject the batch
+                    // during preflight, before any chunk is published, as a
+                    // codec error so callers can classify it.
+                    return Err(VsdbError::Encoding(postcard::Error::SerdeSerCustom));
                 }
             }
             pos = (pos + 1) & mask;
@@ -849,6 +853,29 @@ where
             let PrefixFrame(store, extra) = frame;
             Self::hydrate(store, extra)
         })
+    }
+}
+
+// A nested vector index is a value in its own right. The codec reuses the
+// handle's v19 serialization and namespace-aware restoration.
+impl<K, D, S> crate::common::ende::PostcardValueSerde for VecDex<K, D, S>
+where
+    K: KeyEnDe,
+    D: DistanceMetric<S>,
+    S: Scalar,
+{
+}
+impl<K, D, S> ValueEnDe for VecDex<K, D, S>
+where
+    K: KeyEnDe,
+    D: DistanceMetric<S>,
+    S: Scalar,
+{
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
     }
 }
 
@@ -968,6 +995,21 @@ where
     /// Returns the configured metric and its parameters.
     pub fn metric(&self) -> D {
         self.metric.clone()
+    }
+
+    /// Returns the index's construction configuration with the live
+    /// `ef_search`.
+    ///
+    /// A migration export records this value together with
+    /// [`metric`](Self::metric) so a fresh destination can be constructed with
+    /// the same dimension, graph parameters and search beam. `ef_search`
+    /// reflects the persisted runtime state, including updates made through
+    /// [`set_ef_search`](Self::set_ef_search), not only the creation default.
+    pub fn config(&self) -> HnswConfig {
+        HnswConfig {
+            ef_search: self.state().ef_search,
+            ..self.config.clone()
+        }
     }
 
     fn schema_bytes(config: &HnswConfig, metric: &D) -> Result<Vec<u8>> {
@@ -1568,9 +1610,9 @@ where
     /// # Encoded-key & visit-bound contract
     ///
     /// - The slice passed to `predicate` is the exact output of
-    ///   [`KeyEnDe::encode_key`]. Under the blanket `postcard` implementation,
-    ///   integers use varint encoding and variable-length containers carry a
-    ///   leading length varint — raw prefix checks apply only to
+    ///   [`KeyEnDe::encode_key`]. Under the supported `postcard`-framed
+    ///   codecs, integers use varint encoding and variable-length containers
+    ///   carry a leading length varint — raw prefix checks apply only to
     ///   self-delimiting leading fields or custom fixed-width [`KeyEnDe`]
     ///   implementations, not bytewise range comparisons on `postcard` numbers.
     /// - Graph traversal visits and row reads match [`search_with_filter`](Self::search_with_filter)

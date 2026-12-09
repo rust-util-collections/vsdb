@@ -12,7 +12,7 @@ MMDB's bundled Zstd compression dependency requires a C toolchain.
 ## Getting started
 
 ```bash
-cargo add vsdb@19
+cargo add vsdb@20
 ```
 
 [Write and reopen a map](https://github.com/rust-util-collections/vsdb/blob/master/README.md#quick-start)

@@ -43,7 +43,7 @@ pub struct Orphan<T> {
     inner: MapxOrdRawKey<T>,
 }
 
-impl<T> Serialize for Orphan<T> {
+impl<T: ValueEnDe> Serialize for Orphan<T> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -68,7 +68,7 @@ impl<T> Orphan<T> {
     }
 }
 
-impl<'de, T> Deserialize<'de> for Orphan<T> {
+impl<'de, T: ValueEnDe> Deserialize<'de> for Orphan<T> {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -252,6 +252,18 @@ where
             Self::open_frame,
             Self::instance_id,
         )
+    }
+}
+
+// Nested handles are values in their own right. The codec reuses the handle's
+// v19 serialization and namespace-aware restoration.
+impl<T: ValueEnDe> crate::common::ende::PostcardValueSerde for Orphan<T> {}
+impl<T: ValueEnDe> ValueEnDe for Orphan<T> {
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
     }
 }
 

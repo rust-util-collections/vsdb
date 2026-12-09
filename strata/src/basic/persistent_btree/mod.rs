@@ -1022,6 +1022,18 @@ impl<'de> Deserialize<'de> for PersistentBTree {
     }
 }
 
+// A nested standalone tree is a value in its own right. The codec reuses the
+// handle's v19 serialization and namespace-aware restoration.
+impl crate::common::ende::PostcardValueSerde for PersistentBTree {}
+impl crate::ValueEnDe for PersistentBTree {
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
+    }
+}
+
 impl PersistentBTree {
     fn open_frame(
         crate::common::PrefixFrame(nodes, extra): crate::common::PrefixFrame<'_>,

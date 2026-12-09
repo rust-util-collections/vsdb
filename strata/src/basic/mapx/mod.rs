@@ -17,14 +17,19 @@
 //!
 //! # Fixed-array keys
 //!
-//! `Mapx`'s blanket key codec is serde, and serde implements arrays only
-//! through length 32. Use [`MapxOrd`](crate::MapxOrd) for longer fixed-width
-//! byte keys; its order-preserving codec supports every `[u8; N]`.
+//! `Mapx`'s fixed-array key codec composes through the element codec and the
+//! serde representation, which implements arrays only through length 32. Use
+//! [`MapxOrd`](crate::MapxOrd) for longer fixed-width byte keys; its
+//! order-preserving codec supports every `[u8; N]`.
 //!
 //! ```compile_fail
 //! // `[u8; 33]` has no serde array implementation.
 //! vsdb::Mapx::<[u8; 33], u8>::new();
 //! ```
+//!
+//! Application-defined serde types are not codecs automatically. Opt keys in
+//! with [`impl_canonical_key!`](crate::impl_canonical_key) and values in with
+//! [`impl_lossless_value!`](crate::impl_lossless_value).
 
 #[cfg(test)]
 mod test;

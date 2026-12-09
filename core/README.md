@@ -11,7 +11,7 @@ administration. [Typed collections and indexes in vsdb](https://github.com/rust-
 ## Installation
 
 ```bash
-cargo add vsdb_core@19
+cargo add vsdb_core@20
 ```
 
 VSDB stores data in MMDB, a Rust LSM-tree engine. Building its bundled Zstd

@@ -6,6 +6,73 @@ Compiler requirements below are historical release notes. Current development
 uses the host's installed Rust toolchain, without a declared compatible version
 range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain).
 
+## [v20.0.0]
+
+This is a major release. v20 hard-rejects saved metadata and serialized
+handles that use a removed codec; it does not reinterpret v19 rows. Export
+with v19 and import into a fresh v20 root. See
+[Upgrade from v19 to v20](docs/upgrade.md#upgrade-from-v19-to-v20).
+
+### Removed
+
+- The blanket `KeyEnDe` and `ValueEnDe` implementations for every serde type
+  are removed. A serde derive alone no longer makes a type usable as a key or
+  value. This closes the critical audit finding where `SocketAddrV6` keys and
+  values lost `flowinfo`/`scope_id`, equal `PathBuf` spellings split rows,
+  exhausted `RangeInclusive` values aliased fresh ranges, `serde_json::Value`
+  aliased `false` and zero, and VecDex batch insertion could collapse distinct
+  keys with identical encodings. Verified across the workspace release gates,
+  both cross-version reader/writer directions against sealed `v19.0.9`
+  (compatible bidirectional updates, incompatible schema/metadata rejections
+  with intact store inventories, and `reverse-reader` metadata checks), and the
+  populated-v19-to-fresh-v20 migration rehearsals (including path-collision
+  preflight, `DagMap` override/mask replay, `VerMap` committed/pending state
+  with divergent-ancestry rejection and remapped IDs, and `VecDex`
+  metric/distance verification); the reproducible harness is
+  `strata/tests/fixtures/v19-driver.rs` and
+  `strata/tests/fixtures/codec-compatibility.md`.
+
+### Added
+
+- Explicit codecs for supported standard types: integers (`usize`/`isize`
+  included), `bool`, `char`, `String`, `Box<str>`, byte buffers, fixed arrays
+  through the serde length bound, `Option`, `Vec`, `f32`/`f64` values,
+  `RefCell<T>` values, `SocketAddrV4` and stored collection handles. Their
+  postcard framing is unchanged from v19. Bare `SocketAddrV4` has no scoped
+  fields, so its collections and rows keep working.
+- `vsdb::impl_canonical_key!` and `vsdb::impl_lossless_value!` application
+  opt-ins. They require canonical, injective key bytes or an exact value
+  round trip, with strict end-of-file decoding.
+- `vsdb::SocketAddrKey` and `vsdb::SocketAddrValue`, which encode every IPv4
+  and IPv6 field, and `vsdb::CanonicalPath` for path keys with equal
+  spellings canonicalized to one encoding. Non-UTF-8 path keys are rejected.
+  All three newtypes compose in `Vec`, `Option`, `Box`, fixed arrays and
+  opt-in application structs.
+- Bare `RangeInclusive` and `serde_json::Value` are excluded from both roles,
+  including through `Vec`, `Option` and array containers.
+
+### Fixed
+
+- `VecDex::insert_batch` reports a codec error when distinct keys encode to
+  identical bytes, during preflight and before any chunk commits, instead of
+  silently dropping one of them. Last-occurrence deduplication for equal
+  valid keys is unchanged.
+- Typed handle serialization and restoration (`Mapx`, `MapxOrd`, `Orphan`,
+  `DagMap`, `VerMap` and their raw-key forms) now require the collection's
+  key/value codecs, so a v19 saved metadata file or serialized handle for a
+  removed codec cannot be opened under the same Rust type name.
+- `CanonicalPath` normalizes Windows drive letters to `Prefix`'s uppercase
+  form and keeps verbatim `.` components and `\` separators, so equal paths
+  encode identically and distinct verbatim paths stay distinct.
+
+### Changed
+
+- Both crates and the root `vsdb_core` dependency are versioned `20.0.0`.
+- `docs/upgrade.md`, `strata/docs/maps.md`, `strata/docs/vecdex.md` and the
+  compatibility policy document the compatibility boundary, the v19 export
+  and fresh-store import procedure, conflict handling before writes,
+  unrecoverable data and rollback.
+
 ## [v19.0.9]
 
 Existing v19 stores open in place. No persisted bytes required migration.

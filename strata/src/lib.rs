@@ -51,8 +51,8 @@ pub use basic::{
 };
 
 pub use common::ende::{
-    KeyEnDe, KeyEnDeOrdered, KeyLookup, OrderedBoundEndpoint, OrderedKeyLookup,
-    OrderedRangeBounds, ValueEnDe,
+    CanonicalPath, KeyEnDe, KeyEnDeOrdered, KeyLookup, OrderedBoundEndpoint,
+    OrderedKeyLookup, OrderedRangeBounds, SocketAddrKey, SocketAddrValue, ValueEnDe,
 };
 pub use common::{
     MapReader, MapxOrdRawKeyReadView, MapxOrdReadView, MapxReadView, OrphanReader,

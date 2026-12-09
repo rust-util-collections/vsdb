@@ -10,16 +10,7 @@
 
 ## Open
 
-### [CRITICAL] maps: the blanket serde codec loses fields, aliases distinct keys, and splits equal keys
-- **Where**: `strata/src/common/ende.rs` (`KeyEnDe`, `ValueEnDe` blanket impls, `postcard_key`, `try_postcard_key`); `strata/src/basic/mapx/mod.rs` (`Mapx` lookups and `MapxBatch`); `strata/src/dagmap/typed.rs` (`get`, `insert`, `remove`); `strata/src/vecdex/mod.rs` (user-key encoding and batch insertion); `strata/docs/maps.md#blanket-serde-codec-limits`.
-- **Status**: Open pending explicit acceptance of the public-API and
-  storage-format break. The blanket `KeyEnDe` and `ValueEnDe` implementations
-  remain in this release, all package versions stay at 19.0.9, and the
-  compatible documentation and migration plan are delivered. Only the user
-  can accept the replacement and major-release migration.
-- **What**: The blanket codecs assume serde representations are canonical, injective and decodable. `SocketAddrV6` serialization omits `flowinfo` and `scope_id`, so distinct addresses can overwrite one key and values lose those fields. Equal `PathBuf` values `"a/b"` and `"a//b"` encode differently and can occupy separate rows. An exhausted `255u8..=255u8` and a fresh `0u8..=255u8` both encode as `[0, 255]`, and the exhausted value decodes as nonempty. `serde_json::Value::Bool(false)` and numeric zero both encode as `[0]`; a successfully encoded JSON number cannot be decoded by postcard because its deserializer needs `deserialize_any`. The socket, path, range and JSON cases were reproduced. VecDex batch key collapse is source-traced.
-- **Why**: `KeyEnDe` requires equal keys to encode identically and distinct keys differently; `ValueEnDe` requires a lossless round trip. Automatically accepted types violate those contracts, allowing overwritten or unreachable rows and unreadable or altered values.
-- **Suggested fix**: Replace blanket implementations with explicit canonical codecs for supported types and an opt-in wrapper for arbitrary serde types. Encode all socket fields, canonicalize paths, represent exhausted ranges distinctly or exclude them, and reject or support self-describing JSON values. Regression: test each collision and round trip, including JSON false versus zero and JSON value decoding, plus VecDex batch retention. This is a public API and wire-format change requiring a major-release migration plan. Previously discarded socket fields and old exhausted-range state cannot be recovered. Detect conflicts before rewriting path keys because formerly separate rows may normalize to one key. The delivered [`docs/upgrade.md`](upgrade.md#blanket-serde-codec-limitations) and [`strata/docs/maps.md`](../strata/docs/maps.md#blanket-serde-codec-limits) describe the affected types, data loss, and the required backup/export/import/rollback steps.
+_No open findings._
 
 ---
 

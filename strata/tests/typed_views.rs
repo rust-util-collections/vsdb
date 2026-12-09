@@ -41,23 +41,25 @@ fn reader_pins_sequence_and_entries_write_once() {
     assert_eq!(r.get(), 9);
 }
 
+struct Fallible(u8);
+
+impl vsdb::ValueEnDe for Fallible {
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
+        dst.push(self.0);
+        if self.0 == 255 {
+            return Err(vsdb::VsdbError::InvalidConfig {
+                detail: "invalid test value".into(),
+            });
+        }
+        Ok(())
+    }
+    fn decode_value(bytes: &[u8]) -> vsdb::Result<Self> {
+        Ok(Self(bytes[0]))
+    }
+}
+
 #[test]
 fn failed_guard_commit_keeps_existing_and_vacant_rows_intact() {
-    struct Fallible(u8);
-    impl vsdb::ValueEnDe for Fallible {
-        fn encode_value_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
-            dst.push(self.0);
-            if self.0 == 255 {
-                return Err(vsdb::VsdbError::InvalidConfig {
-                    detail: "invalid test value".into(),
-                });
-            }
-            Ok(())
-        }
-        fn decode_value(bytes: &[u8]) -> vsdb::Result<Self> {
-            Ok(Self(bytes[0]))
-        }
-    }
     common::setup();
     let mut m = Mapx::<u32, Fallible>::new();
     m.insert(&7, &Fallible(3));
@@ -178,35 +180,34 @@ fn update_propagates_stored_value_decode_error_before_callback() {
     );
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckedKey(u8);
+
+impl vsdb::KeyEnDe for CheckedKey {
+    fn encode_key_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
+        if self.0 == 0xff {
+            return Err(VsdbError::InvalidConfig {
+                detail: "rejected key".into(),
+            });
+        }
+        dst.push(self.0);
+        Ok(())
+    }
+    fn decode_key(bytes: &[u8]) -> vsdb::Result<Self> {
+        Ok(Self(bytes[0]))
+    }
+}
+
 #[test]
 fn fallible_typed_edits_propagate_key_encoding_errors() {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct CheckedKey(u8);
-    impl vsdb::KeyEnDe for CheckedKey {
-        fn encode_key_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
-            if self.0 == 0xff {
-                return Err(VsdbError::InvalidConfig {
-                    detail: "rejected key".into(),
-                });
-            }
-            dst.push(self.0);
-            Ok(())
-        }
-        fn decode_key(bytes: &[u8]) -> vsdb::Result<Self> {
-            Ok(Self(bytes[0]))
-        }
-    }
-
     common::setup();
-    let valid = UNIX_EPOCH + Duration::from_secs(1);
-    let pre_epoch = UNIX_EPOCH - Duration::from_secs(1);
+    let valid = FailingKey(1);
+    let failing = FailingKey(0xff);
 
-    let mut map = Mapx::<SystemTime, u32>::new();
+    let mut map = Mapx::<FailingKey, u32>::new();
     map.insert(&valid, &10);
     assert!(matches!(
-        map.update(&pre_epoch, |_| panic!("callback must not run")),
+        map.update(&failing, |_| panic!("callback must not run")),
         Err(VsdbError::Encoding(_))
     ));
     assert_eq!(map.update(&valid, |v| *v += 5).unwrap(), Some(()));
@@ -234,10 +235,10 @@ fn fallible_typed_edits_propagate_key_encoding_errors() {
         None
     );
 
-    let mut dag = DagMap::<SystemTime, u32>::new(None);
+    let mut dag = DagMap::<FailingKey, u32>::new(None);
     dag.insert(&valid, &20);
     assert!(matches!(
-        dag.update(&pre_epoch, |_| panic!("callback must not run")),
+        dag.update(&failing, |_| panic!("callback must not run")),
         Err(VsdbError::Encoding(_))
     ));
     assert_eq!(dag.get(&valid), Some(20));

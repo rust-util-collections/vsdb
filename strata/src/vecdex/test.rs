@@ -2,6 +2,26 @@ use super::*;
 use distance::{Cosine, InnerProduct, L2, MetricKind};
 use std::collections::{HashSet, VecDeque};
 
+// SystemTime's serde encoder rejects pre-epoch values, which exercises the
+// fallible key path in the mutation tests. The test suite opts in explicitly.
+crate::impl_canonical_key!(std::time::SystemTime);
+
+static COUNTING_KEY_DECODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+struct CountingKey(u64);
+
+impl<'de> Deserialize<'de> for CountingKey {
+    fn deserialize<De: serde::Deserializer<'de>>(
+        deserializer: De,
+    ) -> std::result::Result<Self, De::Error> {
+        COUNTING_KEY_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        u64::deserialize(deserializer).map(Self)
+    }
+}
+crate::impl_canonical_key!(CountingKey);
+
 #[test]
 fn extreme_neighbor_caps_only_allocate_for_available_candidates() {
     for (m, m_max0) in [(2, usize::MAX), (usize::MAX, usize::MAX)] {
@@ -472,23 +492,7 @@ fn filtered_search_respects_k() {
 
 #[test]
 fn filtered_search_reuses_decoded_result_keys() {
-    use std::cell::Cell;
-
-    thread_local! {
-        static KEY_DECODES: Cell<usize> = const { Cell::new(0) };
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
-    struct CountingKey(u64);
-
-    impl<'de> Deserialize<'de> for CountingKey {
-        fn deserialize<De: serde::Deserializer<'de>>(
-            deserializer: De,
-        ) -> std::result::Result<Self, De::Error> {
-            KEY_DECODES.with(|count| count.set(count.get() + 1));
-            u64::deserialize(deserializer).map(Self)
-        }
-    }
+    use std::{cell::Cell, sync::atomic::Ordering};
 
     let mut index = VecDex::<CountingKey, L2>::new(HnswConfig {
         dim: 1,
@@ -504,7 +508,7 @@ fn filtered_search_reuses_decoded_result_keys() {
     // When every passing key fits in the cache, result emission must not
     // read it again. Smaller result limits may need uncached keys instead.
     for (k, divisor) in [(32, 1), (7, 2), (1, 32), (4, 100)] {
-        KEY_DECODES.with(|count| count.set(0));
+        COUNTING_KEY_DECODES.store(0, Ordering::Relaxed);
         let predicate_calls = Cell::new(0);
         let results = index
             .search_ef_with_filter(&[0.], k, 32, |key| {
@@ -521,17 +525,17 @@ fn filtered_search_reuses_decoded_result_keys() {
             expected
         );
         assert_eq!(predicate_calls.get(), 32);
-        let decodes = KEY_DECODES.with(Cell::get);
+        let decodes = COUNTING_KEY_DECODES.load(Ordering::Relaxed);
         assert!((32..=32 + results.len()).contains(&decodes));
         if k == 32 || divisor >= 32 {
             assert_eq!(decodes, predicate_calls.get());
         }
     }
 
-    KEY_DECODES.with(|count| count.set(0));
+    COUNTING_KEY_DECODES.store(0, Ordering::Relaxed);
     let results = index.search_ef(&[0.], 7, 32).unwrap();
     assert_eq!(results.len(), 7);
-    assert_eq!(KEY_DECODES.with(Cell::get), results.len());
+    assert_eq!(COUNTING_KEY_DECODES.load(Ordering::Relaxed), results.len());
 
     // Only the first passing key fits at k=1. Start in the farthest isolated
     // component; the closest key discovered by fallback must be read on a
@@ -544,7 +548,7 @@ fn filtered_search_reuses_decoded_result_keys() {
     for id in node_ids {
         index.store.remove(hnsw::adj_key(0, id));
     }
-    KEY_DECODES.with(|count| count.set(0));
+    COUNTING_KEY_DECODES.store(0, Ordering::Relaxed);
     let predicate_calls = Cell::new(0);
     let results = index
         .search_ef_with_filter(&[0.], 1, 32, |_| {
@@ -554,7 +558,7 @@ fn filtered_search_reuses_decoded_result_keys() {
         .unwrap();
     assert_eq!(results[0].0, CountingKey(0));
     assert_eq!(predicate_calls.get(), 32);
-    assert_eq!(KEY_DECODES.with(Cell::get), 33);
+    assert_eq!(COUNTING_KEY_DECODES.load(Ordering::Relaxed), 33);
 }
 
 #[test]
@@ -4609,4 +4613,138 @@ fn insert_batch_preserves_error_ordering_and_partial_chunk_dedup_semantics() {
     for k in 2..=65u64 {
         assert_eq!(partial.get(&k), Some(vec![k as f32, 0.0]));
     }
+}
+
+// Two distinct logical keys that deliberately violate the canonical-key
+// contract by encoding to the same bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CollidingKey(u64);
+
+impl KeyEnDe for CollidingKey {
+    fn encode_key_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        if self.0 >= 1 && self.0 <= 2 {
+            dst.push(0);
+        } else {
+            dst.extend_from_slice(&self.0.to_be_bytes());
+        }
+        Ok(())
+    }
+
+    fn decode_key(_bytes: &[u8]) -> Result<Self> {
+        Ok(Self(0))
+    }
+}
+
+#[test]
+fn insert_batch_rejects_distinct_keys_with_identical_encodings_before_writing() {
+    let mut idx = VecDex::<CollidingKey, L2>::new(HnswConfig {
+        dim: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    idx.insert(&CollidingKey(9), &[9.0, 9.0]).unwrap();
+    let before = idx.store.iter().collect::<Vec<_>>();
+
+    // 70 unique keys span more than one 64-item chunk. Keys 1 and 2 are
+    // distinct but encode identically; preflight must reject the batch
+    // before the first chunk commits.
+    let mut batch: Vec<(CollidingKey, Vec<f32>)> = (10..80u64)
+        .map(|n| (CollidingKey(n), vec![n as f32, 0.0]))
+        .collect();
+    batch.push((CollidingKey(1), vec![1.0, 0.0]));
+    batch.push((CollidingKey(2), vec![2.0, 0.0]));
+
+    let error = idx.insert_batch(&batch).unwrap_err();
+    assert!(
+        matches!(error, VsdbError::Encoding(_)),
+        "collision must be classified as a codec error, got {error:?}"
+    );
+
+    assert_eq!(idx.len(), 1);
+    assert_eq!(idx.store.iter().collect::<Vec<_>>(), before);
+}
+
+#[test]
+fn equal_path_spellings_deduplicate_across_the_chunk_boundary() {
+    use crate::CanonicalPath;
+    use std::path::PathBuf;
+
+    let mut idx = VecDex::<CanonicalPath, L2>::new(HnswConfig {
+        dim: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut batch: Vec<(CanonicalPath, Vec<f32>)> = (0..70u64)
+        .map(|n| {
+            (
+                CanonicalPath(PathBuf::from(format!("dir/{n}"))),
+                vec![n as f32, 0.0],
+            )
+        })
+        .collect();
+    // The two equal spellings straddle the 64-item chunk boundary.
+    batch[63] = (CanonicalPath(PathBuf::from("a/b")), vec![63.0, 0.0]);
+    batch[64] = (CanonicalPath(PathBuf::from("a//b")), vec![64.0, 0.0]);
+
+    idx.insert_batch(&batch).unwrap();
+
+    assert_eq!(idx.len(), 69);
+    assert_eq!(
+        idx.get(&CanonicalPath(PathBuf::from("a//b"))),
+        Some(vec![64.0, 0.0])
+    );
+    // Both spellings resolve through the fallible and infallible lookups, and
+    // the surviving row appears once in iteration.
+    assert_eq!(
+        idx.try_get(&CanonicalPath(PathBuf::from("a/b"))).unwrap(),
+        Some(vec![64.0, 0.0])
+    );
+    assert_eq!(
+        idx.get(&CanonicalPath(PathBuf::from("a/b"))),
+        Some(vec![64.0, 0.0])
+    );
+    assert_eq!(
+        idx.iter()
+            .filter(|(key, _)| key == &CanonicalPath(PathBuf::from("a/b")))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn scoped_socket_batch_keeps_both_vectors() {
+    use crate::SocketAddrKey;
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
+    let mut idx = VecDex::<SocketAddrKey, L2>::new(HnswConfig {
+        dim: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let a = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 1, 10);
+    let b = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 1, 11);
+    idx.insert_batch(&[
+        (SocketAddrKey(a.into()), vec![1.0, 0.0]),
+        (SocketAddrKey(b.into()), vec![0.0, 2.0]),
+    ])
+    .unwrap();
+
+    assert_eq!(idx.len(), 2);
+    assert_eq!(
+        idx.try_get(&SocketAddrKey(a.into())).unwrap(),
+        Some(vec![1.0, 0.0])
+    );
+    assert_eq!(
+        idx.try_get(&SocketAddrKey(b.into())).unwrap(),
+        Some(vec![0.0, 2.0])
+    );
+    let mut rows: Vec<_> = idx.iter().collect();
+    rows.sort_by_key(|(key, _)| *key);
+    assert_eq!(
+        rows,
+        vec![
+            (SocketAddrKey(a.into()), vec![1.0, 0.0]),
+            (SocketAddrKey(b.into()), vec![0.0, 2.0]),
+        ]
+    );
 }

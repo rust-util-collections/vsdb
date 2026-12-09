@@ -38,11 +38,14 @@ fn main() -> vsdb::Result<()> {
 ### Batch writes and recovery
 
 Vectors and queries must have the configured dimension and contain only
-finite components. `insert_batch` validates all input vectors and key
-encodings first, keeps the last occurrence of each key without retaining
-encoded keys across chunks, and publishes up to 64 surviving keys per
-shard batch. If a later chunk fails, earlier successful chunks remain
-committed. For power-loss durability after successful writes, call
+finite components. `K` uses the explicit `KeyEnDe` codec; application key
+types opt in with `vsdb::impl_canonical_key!(K)`.
+`insert_batch` validates all input vectors and key encodings first, keeps
+the last occurrence of each equal key without retaining encoded keys across
+chunks, and publishes up to 64 surviving keys per shard batch. Distinct keys
+whose encodings are identical are rejected during preflight, before the first
+chunk commits, instead of collapsing to one row. If a later chunk fails,
+earlier successful chunks remain committed. For power-loss durability after successful writes, call
 `index.namespace().try_sync_wal()`. [WAL fences and error outcomes](../../docs/storage.md#batch-visibility-and-durability)
 
 If a stored adjacency row contains a truncated ID or an ID beyond the
@@ -134,6 +137,17 @@ assert_eq!(index.metric(), MetricKind::Cosine);
 once on the stored metric and uses one reusable vector buffer across visited
 nodes. Custom parameterized metrics implement `distance(&self, a, b)` and
 provide a deterministic serde encoding for their parameters.
+
+### Migration settings
+
+A migration export records the index's dimension, distance metric and metric
+parameters, and the HNSW configuration including the live `ef_search`, even
+when the index is empty. `VecDex::config()` returns the construction settings
+with the current search beam (including updates made through
+`set_ef_search`), and `VecDex::metric()` returns the metric value. Construct
+the destination with the exported settings instead of defaults, then insert
+the exported vectors; an empty destination still needs the exported dimension
+and settings to keep its identity.
 
 ## Filtered search
 

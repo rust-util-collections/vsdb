@@ -19,13 +19,13 @@ assert_eq!(counts.get("pears"), Some(3));
 
 Borrowed lookups use the stored key type's encoding. `String` accepts `str`.
 Byte keys (`Vec<u8>`, `Box<[u8]>`) accept byte slices for `get`, `get_mut`,
-`contains_key`, and `remove`. Fixed arrays `[u8; N]` also accept byte slices,
-but `Mapx`'s blanket codec is serde, which implements arrays only through
-length 32: `Mapx<[u8; 32], V>` works, while `Mapx<[u8; 33], V>` does not
-compile. Use `MapxOrd<[u8; N], V>`, whose ordered key codec supports every
-`N`, when a longer fixed-width key is required. An array key matches only a
-slice of the same length with the same contents, and it is stored as exactly
-those `N` bytes.
+`contains_key`, and `remove`. Fixed arrays `[T; N]` also accept byte slices
+when `T = u8`, but the fixed-array codec uses the serde representation, which
+implements arrays only through length 32: `Mapx<[u8; 32], V>` works, while
+`Mapx<[u8; 33], V>` does not compile. Use `MapxOrd<[u8; N], V>`, whose
+ordered key codec supports every `N`, when a longer fixed-width key is
+required. An array key matches only a slice of the same length with the same
+contents, and each `[u8; N]` is stored as exactly those `N` bytes.
 
 ```rust
 use vsdb::Mapx;
@@ -37,8 +37,10 @@ assert_eq!(scores.get(b"G".as_slice()), None);
 ```
 
 Implement `KeyLookup<Q>` or `OrderedKeyLookup<Q>` on the owning key type to
-add a borrowed exact-match form. Equal keys must have a canonical encoding. The
-blanket implementation for serde-encoded equality keys requires `Eq + Hash`.
+add a borrowed exact-match form. Equal keys must have a canonical encoding.
+Application key types opt in explicitly with
+`vsdb::impl_canonical_key!(T)`; a serde derive alone does not provide the
+codec. See [key and value codecs](#key-and-value-codecs).
 
 `Clone` and `clone_in` copy every outer row. A value that is itself a nested
 collection is stored as its encoded handle, so the copy still refers to the
@@ -125,28 +127,52 @@ failure occurs before publication and leaves the previous bytes unchanged; a
 persistence failure after WAL append begins has an ambiguous recovery
 outcome.
 
-## Blanket serde codec limits
+## Key and value codecs
 
-Application keys in `Mapx`, `MapxBatch`, `DagMap` and `VecDex`, and all typed
-values, use the blanket serde codecs by default. `Orphan<T>` has no
-application key: it stores one typed value at the fixed raw key `[]`, and only
-that value is encoded. The blanket implementations cover every type that
-implements `Serialize + DeserializeOwned` (and `Eq + Hash` for keys), so
-Rust's coherence rules reject an explicit `KeyEnDe` or `ValueEnDe`
-implementation for any such type with `E0119`. An application can supply an
-explicit codec for a wrapper or domain type that does not implement the
-corresponding serde traits, or does not implement `Hash` for a key; that
-explicit implementation determines its own encoding.
+`KeyEnDe` and `ValueEnDe` are implemented explicitly. A serde `Serialize` or
+`Deserialize` derive is not a codec; the application opts in and owns the
+contract:
 
-For applications that keep the blanket implementations, those codecs require
-a canonical, injective key encoding and a lossless value round trip, which not
-every serde type satisfies. Known cases include
-`SocketAddrV6` (drops `flowinfo` and `scope_id`), non-canonical `PathBuf`
-spellings, exhausted ranges that alias fresh ranges, and self-describing
-JSON values. Distinct keys can therefore overwrite each other, and values can
-lose fields or fail to decode. Keep persisted application types within the
-canonical, lossless subset described in the migration guide.
-[Codec limitations and migration](../../docs/upgrade.md#blanket-serde-codec-limitations)
+```rust
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Hash)]
+struct TenantId(u64);
+vsdb::impl_canonical_key!(TenantId); // equal keys -> identical bytes
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Account {
+    balance: u64,
+}
+vsdb::impl_lossless_value!(Account); // exact value round trip
+```
+
+Canonical keys must encode equal keys identically, distinct keys differently,
+and decode exact bytes. Lossless values must round-trip exactly. Strict
+end-of-file decoding rejects trailing bytes.
+
+The supported standard types are integers, `bool`, `char`, `usize`/`isize`,
+`String`, `Box<str>`, byte vectors and boxes, fixed arrays through the serde
+length bound, `Option`, `Vec`, `f32`/`f64` (values only), `RefCell` (values
+only), `SocketAddrV4` (lossless, keep its v19 bytes), and stored collection
+handles. These keep their v19 bytes.
+
+The `vsdb::SocketAddrKey`, `vsdb::SocketAddrValue` and `vsdb::CanonicalPath`
+newtypes compose in `Vec`, `Option`, `Box`, fixed arrays (0–32) and opt-in
+application structs; the container adds its usual postcard framing around a
+deterministic element encoding. Bare excluded forms stay excluded through
+nesting.
+
+Excluded forms need an explicit replacement:
+
+- Use `vsdb::SocketAddrKey` and `vsdb::SocketAddrValue`; the bare `SocketAddr`
+  and `SocketAddrV6` forms drop IPv6 `flowinfo` and `scope_id`.
+- Use `vsdb::CanonicalPath` for keys; bare `PathBuf` round-trips spellings
+  inconsistently and is excluded for values.
+- `RangeInclusive` loses its exhausted state and is excluded from both roles.
+- `serde_json::Value` is self-describing, aliases values such as `false` and
+  zero, and is excluded from both roles.
+
+Rules requiring these exclusions and the v19 export/import procedure are in
+[Upgrade from v19 to v20](../../docs/upgrade.md#upgrade-from-v19-to-v20).
 
 ## Durability fences
 

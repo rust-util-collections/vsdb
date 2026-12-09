@@ -312,6 +312,27 @@ where
     }
 }
 
+// A nested slot index is a value in its own right. The codec reuses the
+// handle's v19 serialization and namespace-aware restoration.
+impl<S, K> crate::common::ende::PostcardValueSerde for SlotDex<S, K>
+where
+    S: SlotType,
+    K: KeyEnDeOrdered,
+{
+}
+impl<S, K> crate::ValueEnDe for SlotDex<S, K>
+where
+    S: SlotType,
+    K: KeyEnDeOrdered,
+{
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
+    }
+}
+
 impl<'de, S, K> Deserialize<'de> for SlotDex<S, K>
 where
     S: SlotType,

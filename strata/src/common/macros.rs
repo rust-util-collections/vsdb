@@ -19,7 +19,14 @@ macro_rules! define_map_wrapper {
             $phantom_field: $phantom_type,
         }
 
-        impl<$($wrapper_generics),*> serde::Serialize for $wrapper_name<$($wrapper_generics),*> {
+        // The codec bounds keep an excluded key or value type from naming a
+        // serialized handle at all: a v19 handle for such a schema cannot be
+        // presented to the v20 reader, even though the type name would still
+        // hash to the same tag.
+        impl<$($wrapper_generics),*> serde::Serialize for $wrapper_name<$($wrapper_generics),*>
+        where
+            $($trait_bounds)+
+        {
             fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
             where
                 S: serde::Serializer,
@@ -29,7 +36,10 @@ macro_rules! define_map_wrapper {
             }
         }
 
-        impl<'de, $($wrapper_generics),*> serde::Deserialize<'de> for $wrapper_name<$($wrapper_generics),*> {
+        impl<'de, $($wrapper_generics),*> serde::Deserialize<'de> for $wrapper_name<$($wrapper_generics),*>
+        where
+            $($trait_bounds)+
+        {
             fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
             where
                 D: serde::Deserializer<'de>,
@@ -40,6 +50,31 @@ macro_rules! define_map_wrapper {
                         $phantom_field: std::marker::PhantomData,
                     })
                 })
+            }
+        }
+
+        // Stored collection handles are values in their own right. The codec
+        // reuses the handle's established serialization (including its
+        // namespace-aware restoration) and keeps the v19 byte layout.
+        impl<$($wrapper_generics),*> $crate::common::ende::PostcardValueSerde
+            for $wrapper_name<$($wrapper_generics),*>
+        where
+            $($trait_bounds)+
+        {
+        }
+
+        impl<$($wrapper_generics),*> $crate::ValueEnDe for $wrapper_name<$($wrapper_generics),*>
+        where
+            $($trait_bounds)+
+        {
+            fn encode_value_into(
+                &self,
+                dst: &mut Vec<u8>,
+            ) -> $crate::common::error::Result<()> {
+                $crate::common::ende::encode_postcard_value_into(self, dst)
+            }
+            fn decode_value(bytes: &[u8]) -> $crate::common::error::Result<Self> {
+                $crate::common::ende::decode_postcard_exact(bytes)
             }
         }
 

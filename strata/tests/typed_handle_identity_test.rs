@@ -9,9 +9,11 @@ mod accounting {
     pub struct Record {
         pub amount: u64,
     }
+    vsdb::impl_lossless_value!(Record);
 
     #[derive(super::Serialize, super::Deserialize, PartialEq, Eq, Hash)]
     pub struct Key(pub u64);
+    vsdb::impl_canonical_key!(Key);
 }
 
 mod access {
@@ -19,9 +21,11 @@ mod access {
     pub struct Record {
         pub enabled: bool,
     }
+    vsdb::impl_lossless_value!(Record);
 
     #[derive(super::Serialize, super::Deserialize, PartialEq, Eq, Hash)]
     pub struct Key(pub u64);
+    vsdb::impl_canonical_key!(Key);
 }
 
 #[test]
@@ -52,6 +56,7 @@ fn sibling_block_types_sharing_a_reported_name_share_a_type_tag() {
     let id = {
         #[derive(Debug, PartialEq, Serialize, Deserialize)]
         struct Row(i8);
+        vsdb::impl_lossless_value!(Row);
         let mut map = Mapx::<u32, Row>::new();
         map.insert(&7, &Row(-1));
         map.save_meta().unwrap()
@@ -59,6 +64,7 @@ fn sibling_block_types_sharing_a_reported_name_share_a_type_tag() {
     {
         #[derive(Debug, PartialEq, Serialize, Deserialize)]
         struct Row(u8);
+        vsdb::impl_lossless_value!(Row);
         let restored = Mapx::<u32, Row>::from_meta(id).unwrap();
         assert_eq!(restored.get(&7), Some(Row(255)));
     }

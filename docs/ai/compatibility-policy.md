@@ -75,6 +75,32 @@ not major-bump; leave it Open.
 
 If no safe auto-migration: say so; require old-version full export then import into a fresh new-version root.
 
+### Accepted in v20: blanket serde codec removal
+
+The repository owner accepted removing the blanket `KeyEnDe`/`ValueEnDe`
+implementations and migrating in the v20 major release. The break is:
+
+- **Removed:** automatic serde eligibility for keys and values.
+- **Kept:** v19 bytes and handles for supported scalars, strings, byte
+  buffers, fixed arrays through the serde bound, `Option`, `Vec`, `RefCell`,
+  bare `SocketAddrV4` (it has no scoped fields) and stored collection handles.
+- **Replaced:** the lossy bare `SocketAddr`/`SocketAddrV6` and `PathBuf`
+  codecs. `SocketAddrKey`, `SocketAddrValue` and `CanonicalPath` carry stable
+  v20 type identities; v19 saved metadata and handles for those bare types are
+  rejected.
+- **Excluded:** bare `RangeInclusive` and `serde_json::Value` from both
+  roles, including through containers.
+- **Opt-in:** application types use `impl_canonical_key!` or
+  `impl_lossless_value!`. Serde derives alone confer neither codec.
+
+There is no safe automatic migration. v20 hard-rejects incompatible handles
+and metadata; the operator exports with v19, resolves canonical-key
+collisions before writing, and imports into a fresh v20 root.
+[Upgrade from v19 to v20](../upgrade.md#upgrade-from-v19-to-v20)
+
+Do not extend the exclusion list or accept another wire break without a new
+explicit decision.
+
 ## Review questions
 
 - Old handle/meta/dir opens safely?

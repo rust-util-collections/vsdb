@@ -12,7 +12,7 @@ Merkle proofs, slot pagination, parent overlays and vector search. Use
 ## Quick start
 
 ```sh
-cargo add vsdb@19
+cargo add vsdb@20
 ```
 
 VSDB supports `x86_64` and `aarch64`. Building MMDB's bundled Zstd backend

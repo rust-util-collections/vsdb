@@ -9,6 +9,7 @@ struct SampleBlock {
     idx: u64,
     data: Vec<u64>,
 }
+vsdb::impl_lossless_value!(SampleBlock);
 
 fn gen_sample(idx: u64) -> SampleBlock {
     SampleBlock {
