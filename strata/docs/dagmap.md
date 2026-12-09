@@ -30,6 +30,13 @@ Serialize structural changes to each connected graph. Each node owns a raw
 map on the root's shard. Creating a child publishes its owner record and the
 parent's edge and next edge ID in one batch.
 
+`is_dead()` reports whether a node has no parent, children or live local
+entries. It reads `NodeMeta`, the child-edge rows, the local value rows and
+the owner registry edge from one committed snapshot, so concurrent
+structural and value writes cannot combine states that never existed
+together. A `Clearing` node is not dead while the authenticated owner registry
+edge still links it, whichever state the owner is in.
+
 `prune()` consumes the selected node (the head) and returns the surviving
 root. It removes ancestor side branches, folds the path from root to head,
 reparents the head's surviving children and clears consumed nodes. One batch

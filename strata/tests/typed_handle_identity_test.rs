@@ -9,9 +9,11 @@ mod accounting {
     pub struct Record {
         pub amount: u64,
     }
+    vsdb::impl_lossless_value!(Record);
 
     #[derive(super::Serialize, super::Deserialize, PartialEq, Eq, Hash)]
     pub struct Key(pub u64);
+    vsdb::impl_canonical_key!(Key);
 }
 
 mod access {
@@ -19,9 +21,11 @@ mod access {
     pub struct Record {
         pub enabled: bool,
     }
+    vsdb::impl_lossless_value!(Record);
 
     #[derive(super::Serialize, super::Deserialize, PartialEq, Eq, Hash)]
     pub struct Key(pub u64);
+    vsdb::impl_canonical_key!(Key);
 }
 
 #[test]
@@ -41,6 +45,29 @@ fn same_named_value_cannot_restore_or_rewrite_another_schema() {
     type RecordAlias = accounting::Record;
     let restored = MapxOrd::<u64, RecordAlias>::from_meta(id).unwrap();
     assert_eq!(restored.get(&7).unwrap().amount, 1);
+}
+
+#[test]
+fn sibling_block_types_sharing_a_reported_name_share_a_type_tag() {
+    common::setup();
+    // Block-local items in sibling blocks of one function report the same
+    // `type_name`. The tag is a name hash, so it cannot tell these distinct
+    // schemas apart: restored bytes are reinterpreted with the second type.
+    let id = {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Row(i8);
+        vsdb::impl_lossless_value!(Row);
+        let mut map = Mapx::<u32, Row>::new();
+        map.insert(&7, &Row(-1));
+        map.save_meta().unwrap()
+    };
+    {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Row(u8);
+        vsdb::impl_lossless_value!(Row);
+        let restored = Mapx::<u32, Row>::from_meta(id).unwrap();
+        assert_eq!(restored.get(&7), Some(Row(255)));
+    }
 }
 
 #[test]

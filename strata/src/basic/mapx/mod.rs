@@ -14,6 +14,22 @@
 //! # std::fs::remove_dir_all(dir)?;
 //! # Ok::<(), vsdb::VsdbError>(())
 //! ```
+//!
+//! # Fixed-array keys
+//!
+//! `Mapx`'s fixed-array key codec composes through the element codec and the
+//! serde representation, which implements arrays only through length 32. Use
+//! [`MapxOrd`](crate::MapxOrd) for longer fixed-width byte keys; its
+//! order-preserving codec supports every `[u8; N]`.
+//!
+//! ```compile_fail
+//! // `[u8; 33]` has no serde array implementation.
+//! vsdb::Mapx::<[u8; 33], u8>::new();
+//! ```
+//!
+//! Application-defined serde types are not codecs automatically. Opt keys in
+//! with [`impl_canonical_key!`](crate::impl_canonical_key) and values in with
+//! [`impl_lossless_value!`](crate::impl_lossless_value).
 
 #[cfg(test)]
 mod test;
@@ -42,6 +58,11 @@ define_map_wrapper! {
     #[doc = "`K` must encode deterministically. Do not use `HashMap`, `HashSet`,"]
     #[doc = "or wrappers containing them as keys; their randomized iteration order"]
     #[doc = "can produce different storage bytes for logically equal keys."]
+    #[doc = ""]
+    #[doc = "# Fixed-array keys"]
+    #[doc = ""]
+    #[doc = "The blanket serde codec supports `[u8; N]` keys only for `N <= 32`."]
+    #[doc = "Use [`MapxOrd`](crate::MapxOrd) for longer arrays."]
     pub struct Mapx<K, V> {
         inner: MapxOrdRawKey<V>,
         _p: PhantomData<K>,
@@ -60,6 +81,12 @@ where
     /// `Box<[u8]>`, or `[u8; N]` keys. Array queries must have length `N`;
     /// other lengths miss. Other borrowed forms must satisfy [`KeyLookup`]'s
     /// encoding contract.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be serialized. Fixed-array keys are bounded
+    /// by serde's `0..=32` length support; `&[u8]` queries must have the
+    /// array's length to match.
     #[inline(always)]
     pub fn get<Q>(&self, key: &Q) -> Option<V>
     where
@@ -71,6 +98,10 @@ where
 
     /// Retrieves a mutable reference to a value in the map (borrowed key
     /// forms as in [`get`](Self::get)).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be serialized.
     #[inline(always)]
     pub fn get_mut<Q>(&mut self, key: &Q) -> Option<ValueMut<'_, V>>
     where
@@ -95,6 +126,10 @@ where
 
     /// Checks if the map contains a value for the specified key (borrowed
     /// key forms as in [`get`](Self::get)).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be serialized.
     #[inline(always)]
     pub fn contains_key<Q>(&self, key: &Q) -> bool
     where
@@ -105,6 +140,14 @@ where
     }
 
     /// Inserts a key-value pair into the map.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key or value cannot be serialized, if the map is in
+    /// read-only mode, or if the engine rejects the write. Use
+    /// [`KeyEnDe::try_with_encoded_key`] or [`ValueEnDe::encode_value_into`]
+    /// to observe a serialization failure before choosing a fallible
+    /// collection operation.
     #[inline(always)]
     pub fn insert(&mut self, key: &K, value: &V) {
         key.with_encoded_key(|k| self.inner.insert(k, value))
@@ -113,7 +156,9 @@ where
     /// Gets an entry for a given key, allowing for in-place modification.
     ///
     /// # Panics
-    /// A slice addressing a fixed-array key must have the array's exact length.
+    ///
+    /// Panics if the key cannot be serialized, or if a slice addresses a
+    /// fixed-array key and does not have the array's exact length.
     #[inline(always)]
     pub fn entry<Q: ?Sized>(&mut self, key: &Q) -> Entry<'_, V>
     where
@@ -159,6 +204,10 @@ where
 
     /// Removes a key from the map (borrowed key forms as in
     /// [`get`](Self::get)).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be serialized.
     #[inline(always)]
     pub fn remove<Q>(&mut self, key: &Q)
     where
@@ -290,11 +339,24 @@ where
     V: ValueEnDe,
 {
     /// Insert a key-value pair into the batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key or value cannot be serialized. The batch is built
+    /// eagerly, so encode with [`KeyEnDe::try_with_encoded_key`] or
+    /// [`ValueEnDe::encode_value_into`] first when a serialization failure
+    /// must be reported instead of unwinding.
     pub fn insert(&mut self, key: &K, value: &V) {
         key.with_encoded_key(|k| self.inner.insert(k, value));
     }
 
     /// Remove a key in the batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be serialized. The batch is built eagerly, so
+    /// encode with [`KeyEnDe::try_with_encoded_key`] first when a
+    /// serialization failure must be reported instead of unwinding.
     pub fn remove(&mut self, key: &K) {
         key.with_encoded_key(|k| self.inner.remove(k));
     }

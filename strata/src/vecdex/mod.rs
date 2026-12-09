@@ -64,7 +64,7 @@ mod hnsw;
 pub type VecDexDyn<K, S = f32> = VecDex<K, distance::MetricKind, S>;
 
 use crate::common::{
-    InstanceId,
+    InstanceId, PREFIX_SIZE,
     ende::{KeyEnDe, ValueEnDe},
     ensure_process_writable, ensure_writable,
     error::{Result, VsdbError},
@@ -118,6 +118,10 @@ pub struct HnswConfig {
 
 impl HnswConfig {
     /// Rejects configurations under which the graph cannot work.
+    ///
+    /// This is scalar-agnostic and does not check whether a vector row fits a
+    /// storage entry; that bound depends on `size_of::<S>()` and is enforced
+    /// by the `VecDex::new*` constructors.
     pub fn validate(&self) -> Result<()> {
         let invalid = |detail: &str| {
             Err(VsdbError::InvalidConfig {
@@ -140,6 +144,41 @@ impl HnswConfig {
             return invalid("ef_construction must be > 0");
         }
         Ok(())
+    }
+
+    /// Rejects a dimension whose encoded vector row cannot fit one storage
+    /// entry.
+    ///
+    /// The row is the map's physical prefix, the nine-byte tagged node key
+    /// and `dim * size_of::<S>()` value bytes. This check applies at index
+    /// creation only: restoration keeps accepting historical empty indexes so
+    /// their handles and instance IDs remain valid.
+    fn validate_row<S: Scalar>(&self) -> Result<()> {
+        // Tag byte plus the big-endian node id.
+        const VECTOR_NODE_KEY_LEN: usize = size_of::<u64>() + 1;
+        let row = self
+            .dim
+            .checked_mul(size_of::<S>())
+            .and_then(|bytes| bytes.checked_add(PREFIX_SIZE))
+            .and_then(|bytes| bytes.checked_add(VECTOR_NODE_KEY_LEN));
+        match row {
+            Some(total) if total <= vsdb_core::MAX_WRITE_ENTRY_SIZE => Ok(()),
+            _ => {
+                // Overhead is the map prefix plus the tagged node key.
+                let overhead = PREFIX_SIZE + VECTOR_NODE_KEY_LEN;
+                let limit = vsdb_core::MAX_WRITE_ENTRY_SIZE;
+                let max_dim = limit.saturating_sub(overhead) / size_of::<S>();
+                Err(VsdbError::InvalidConfig {
+                    detail: format!(
+                        "VecDex: dimension {} with {}-byte scalars cannot fit \
+                         one vector row; the entry limit is {limit} and the \
+                         largest fitting dimension is {max_dim}",
+                        self.dim,
+                        size_of::<S>(),
+                    ),
+                })
+            }
+        }
     }
 }
 
@@ -286,6 +325,30 @@ fn decode_vector<S: Scalar>(raw: &[u8], dim: usize) -> Result<Vec<S>> {
     let mut vector = Vec::new();
     decode_vector_into(raw, dim, &mut vector)?;
     Ok(vector)
+}
+
+/// Reads a key's forward mapping and vector from one committed snapshot.
+///
+/// An absent mapping yields `Ok(None)`; a live mapping whose vector row is
+/// missing or has an invalid width is corruption, not absence.
+fn point_lookup<K: KeyEnDe, S: Scalar>(
+    view: &MapxRawReadView<'_>,
+    key: &K,
+    dim: usize,
+) -> Result<Option<Vec<S>>> {
+    key.try_with_encoded_key(|key_bytes| {
+        // Decode directly from the pinned snapshot slices: copying each row
+        // into a temporary `Vec` would defeat `get_pinned` on every point read.
+        let Some(node_id) = view.try_get_with(user_key(key_bytes), decode_node_id)?
+        else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        test::after_forward_lookup();
+        view.try_get_with(node_key(TAG_VEC, node_id), |raw| decode_vector(raw, dim))?
+            .map(Some)
+            .ok_or_else(|| corrupt("VecDex: missing vector for a live forward mapping"))
+    })
 }
 // =========================================================================
 // Key codecs
@@ -540,7 +603,7 @@ impl<'a, S: Scalar> Txn<'a, S> {
     }
 
     /// Applies the pruning result of
-    /// [`prune_selection`](hnsw::prune_selection) for `(node, layer)` and
+    /// [`prune_selection`] for `(node, layer)` and
     /// detaches the evicted back-edges, mirroring the insert-time
     /// neighbor-eviction protocol. When `keep` is present, it is retained
     /// by displacing the heuristic's last choice if necessary.
@@ -703,7 +766,11 @@ impl SeenKeys {
                 collision_scratch.clear();
                 existing_key.encode_key_into(collision_scratch)?;
                 if collision_scratch.as_slice() == encoded_key {
-                    return Ok(false);
+                    // Distinct keys must not share encoded bytes: silently
+                    // collapsing them would drop a row. Reject the batch
+                    // during preflight, before any chunk is published, as a
+                    // codec error so callers can classify it.
+                    return Err(VsdbError::Encoding(postcard::Error::SerdeSerCustom));
                 }
             }
             pos = (pos + 1) & mask;
@@ -789,6 +856,29 @@ where
     }
 }
 
+// A nested vector index is a value in its own right. The codec reuses the
+// handle's v19 serialization and namespace-aware restoration.
+impl<K, D, S> crate::common::ende::PostcardValueSerde for VecDex<K, D, S>
+where
+    K: KeyEnDe,
+    D: DistanceMetric<S>,
+    S: Scalar,
+{
+}
+impl<K, D, S> ValueEnDe for VecDex<K, D, S>
+where
+    K: KeyEnDe,
+    D: DistanceMetric<S>,
+    S: Scalar,
+{
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
+    }
+}
+
 impl<K, D, S> std::fmt::Debug for VecDex<K, D, S>
 where
     K: KeyEnDe,
@@ -827,6 +917,7 @@ where
     /// writability are checked before `Default` runs.
     pub fn new_in(ns: &crate::common::Namespace, config: HnswConfig) -> Result<Self> {
         config.validate()?;
+        config.validate_row::<S>()?;
         ensure_process_writable("vector index new")?;
         let metric = ns.scope(D::default);
         Self::new_with_metric_in(ns, metric, config)
@@ -843,11 +934,14 @@ where
     ///
     /// [`VsdbError::InvalidConfig`] unless `dim > 0`, `m >= 2`,
     /// `m_max0 >= m` (else base-layer nodes have no edges and become
-    /// unreachable) and `ef_construction > 0` (else a layer search returns
-    /// no candidates). [`VsdbError::ReadOnly`] in read-only mode, or the
-    /// error from opening the ambient namespace.
+    /// unreachable), `ef_construction > 0` (else a layer search returns
+    /// no candidates), and one vector row fits a storage entry
+    /// (`dim * size_of::<S>() + PREFIX_SIZE + 9 <= max write entry size`).
+    /// [`VsdbError::ReadOnly`] in read-only mode, or the error from opening
+    /// the ambient namespace.
     pub fn new(config: HnswConfig) -> Result<Self> {
         config.validate()?;
+        config.validate_row::<S>()?;
         ensure_process_writable("vector index new")?;
         let ns = crate::common::Namespace::try_current()?;
         Self::new_in(&ns, config)
@@ -860,6 +954,7 @@ where
     /// Matches [`new`](Self::new).
     pub fn new_with_metric(metric: D, config: HnswConfig) -> Result<Self> {
         config.validate()?;
+        config.validate_row::<S>()?;
         ensure_process_writable("vector index new")?;
         let ns = crate::common::Namespace::try_current()?;
         Self::new_with_metric_in(&ns, metric, config)
@@ -872,6 +967,7 @@ where
         config: HnswConfig,
     ) -> Result<Self> {
         config.validate()?;
+        config.validate_row::<S>()?;
         ensure_process_writable("vector index new")?;
         let state = GraphState {
             ef_search: config.ef_search,
@@ -899,6 +995,21 @@ where
     /// Returns the configured metric and its parameters.
     pub fn metric(&self) -> D {
         self.metric.clone()
+    }
+
+    /// Returns the index's construction configuration with the live
+    /// `ef_search`.
+    ///
+    /// A migration export records this value together with
+    /// [`metric`](Self::metric) so a fresh destination can be constructed with
+    /// the same dimension, graph parameters and search beam. `ef_search`
+    /// reflects the persisted runtime state, including updates made through
+    /// [`set_ef_search`](Self::set_ef_search), not only the creation default.
+    pub fn config(&self) -> HnswConfig {
+        HnswConfig {
+            ef_search: self.state().ef_search,
+            ..self.config.clone()
+        }
     }
 
     fn schema_bytes(config: &HnswConfig, metric: &D) -> Result<Vec<u8>> {
@@ -1007,6 +1118,15 @@ where
     }
 
     /// Deep-copies the entire index, preserving its graph, into a fresh prefix.
+    ///
+    /// The copy keeps the source metric's serialized parameters verbatim and
+    /// resolves them in the destination namespace on reopen. A
+    /// namespace-scoped metric that only accepts its source namespace
+    /// therefore yields a copy that `clone_in` and
+    /// [`save_meta`](Self::save_meta) can write but
+    /// [`from_meta`](Self::from_meta) cannot reopen, returning
+    /// [`VsdbError::Encoding`]. Copy such an index only into its own
+    /// namespace.
     pub fn clone_in(&self, ns: &crate::Namespace) -> Result<Self> {
         let mut store = self.store.clone_in(ns)?;
         match Self::validate_copied_store(&store, &self.binding) {
@@ -1092,19 +1212,31 @@ where
     /// snapshot, so a concurrent atomic replacement cannot return `None`
     /// for a key that remains present.
     ///
-    /// Panics if the stored forward mapping or vector has an invalid width.
+    /// # Panics
+    ///
+    /// Panics if the key cannot be encoded, a storage read fails, or a live
+    /// forward mapping's vector row is missing or has an invalid width. An
+    /// absent key returns `None` without panicking. Use
+    /// [`try_get`](Self::try_get) for the fallible form.
     pub fn get(&self, key: &K) -> Option<Vec<S>> {
-        let view = self.store.read_view();
-        let node_id = decode_node_id(&view.get(user_key(&key.encode_key()))?)
-            .expect("VecDex: corrupt forward mapping");
-        #[cfg(test)]
-        test::after_forward_lookup();
-        view.get(node_key(TAG_VEC, node_id)).map(|raw| {
-            decode_vector(&raw, self.config.dim).expect("VecDex: corrupt vector")
-        })
+        self.try_get(key).expect("VecDex: point read failed")
+    }
+
+    /// Fallible form of [`get`](Self::get).
+    ///
+    /// Returns `Ok(None)` when the key has no forward mapping. A live
+    /// forward mapping whose vector row is missing or has an invalid width
+    /// is reported as [`VsdbError::Corrupt`]. Key-encoding and storage
+    /// errors are propagated.
+    pub fn try_get(&self, key: &K) -> Result<Option<Vec<S>>> {
+        point_lookup(&self.store.read_view(), key, self.config.dim)
     }
 
     /// Returns `true` if the index contains the given key.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be encoded.
     pub fn contains_key(&self, key: &K) -> bool {
         self.store.contains_key(user_key(&key.encode_key()))
     }
@@ -1478,9 +1610,9 @@ where
     /// # Encoded-key & visit-bound contract
     ///
     /// - The slice passed to `predicate` is the exact output of
-    ///   [`KeyEnDe::encode_key`]. Under the blanket `postcard` implementation,
-    ///   integers use varint encoding and variable-length containers carry a
-    ///   leading length varint — raw prefix checks apply only to
+    ///   [`KeyEnDe::encode_key`]. Under the supported `postcard`-framed
+    ///   codecs, integers use varint encoding and variable-length containers
+    ///   carry a leading length varint — raw prefix checks apply only to
     ///   self-delimiting leading fields or custom fixed-width [`KeyEnDe`]
     ///   implementations, not bytewise range comparisons on `postcard` numbers.
     /// - Graph traversal visits and row reads match [`search_with_filter`](Self::search_with_filter)

@@ -1,6 +1,10 @@
 use super::*;
 use std::cell::RefCell;
 
+// A deliberately non-canonical value encoding: value codecs only need a
+// lossless round trip, and this exercises write-back that must not rewrite it.
+crate::impl_lossless_value!(std::collections::HashMap<u32, u32>);
+
 #[test]
 fn test_insert() {
     let mut hdr: MapxOrdRawKey<usize> = MapxOrdRawKey::new();
@@ -299,6 +303,7 @@ fn guards_discard_edits_interrupted_by_panic() {
         a: u64,
         b: u64,
     }
+    crate::impl_lossless_value!(Acct);
 
     let mut map: MapxOrdRawKey<Acct> = MapxOrdRawKey::new();
     map.insert([1], &Acct { a: 1, b: 1 });

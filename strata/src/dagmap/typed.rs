@@ -16,12 +16,12 @@ pub struct DagMap<K, V> {
     key: PhantomData<K>,
 }
 
-impl<K, V> Serialize for DagMap<K, V> {
+impl<K: KeyEnDe, V: ValueEnDe> Serialize for DagMap<K, V> {
     fn serialize<S: Serializer>(&self, s: S) -> StdResult<S::Ok, S::Error> {
         self.inner.inner.serialize_as::<Self, _>(s)
     }
 }
-impl<'de, K, V> Deserialize<'de> for DagMap<K, V> {
+impl<'de, K: KeyEnDe, V: ValueEnDe> Deserialize<'de> for DagMap<K, V> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> StdResult<Self, D::Error> {
         crate::common::deserialize_prefix_handle::<Self, _, _>(d, |frame| {
             Ok(Self {
@@ -54,12 +54,16 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
     ///
     /// # Panics
     ///
-    /// Panics on a storage read failure, metadata that does not decode, or a
-    /// value that cannot be decoded.
+    /// Panics if the key cannot be serialized, on a storage read failure,
+    /// metadata that does not decode, or a value that cannot be decoded.
     pub fn get(&self, key: &K) -> Option<V> {
         key.with_encoded_key(|k| self.inner.get(k))
     }
     /// Edits a local override.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be serialized or on a storage read failure.
     pub fn get_mut(&mut self, key: &K) -> Option<ValueMut<'_, V>> {
         key.with_encoded_key(|k| self.inner.get_mut(k))
     }
@@ -77,10 +81,23 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
         key.try_with_encoded_key(|k| self.inner.update(k, edit))
     }
     /// Stores an override on this node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key or value cannot be serialized, if the node is in
+    /// read-only mode, or if the engine rejects the write. Use
+    /// [`KeyEnDe::try_with_encoded_key`] or [`ValueEnDe::encode_value_into`]
+    /// to observe a serialization failure.
     pub fn insert(&mut self, key: &K, v: &V) {
         key.with_encoded_key(|k| self.inner.insert(k, v))
     }
     /// Masks this key on this node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be serialized or if the engine rejects the
+    /// write. Use [`KeyEnDe::try_with_encoded_key`] to observe a
+    /// serialization failure first.
     pub fn remove(&mut self, key: &K) {
         key.with_encoded_key(|k| self.inner.remove(k))
     }
@@ -163,6 +180,18 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
         self.inner.is_the_same_instance(&other.inner)
     }
 }
+// A nested DAG handle is a value in its own right. The codec reuses the
+// handle's v19 serialization and namespace-aware restoration.
+impl<K: KeyEnDe, V: ValueEnDe> crate::common::ende::PostcardValueSerde for DagMap<K, V> {}
+impl<K: KeyEnDe, V: ValueEnDe> ValueEnDe for DagMap<K, V> {
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
+    }
+}
+
 impl<K: KeyEnDe, V: ValueEnDe> Clone for DagMap<K, V> {
     fn clone(&self) -> Self {
         self.clone_in(&self.namespace()).expect("DAG deep clone")

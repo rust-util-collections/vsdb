@@ -1,6 +1,16 @@
 use super::*;
 use std::cell::RefCell;
 
+#[derive(
+    Default, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize,
+)]
+struct Foo {
+    a: i32,
+    b: String,
+    c: bool,
+}
+crate::impl_lossless_value!(Foo);
+
 #[test]
 fn test_compare() {
     assert_eq!(Orphan::new(0), 0);
@@ -48,15 +58,6 @@ fn test_mut() {
 
 #[test]
 fn custom_types() {
-    #[derive(
-        Default, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize,
-    )]
-    struct Foo {
-        a: i32,
-        b: String,
-        c: bool,
-    }
-
     assert_eq!(Orphan::new(Foo::default()), Foo::default());
     assert_eq!(Orphan::new(Foo::default()), Orphan::new(Foo::default()));
 
@@ -307,6 +308,8 @@ fn from_meta_checks_namespace_identity_and_trailing_bytes() {
 struct AmbientNestedMap {
     seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
+
+crate::impl_lossless_value!(AmbientNestedMap);
 
 impl serde::Serialize for AmbientNestedMap {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>

@@ -41,23 +41,25 @@ fn reader_pins_sequence_and_entries_write_once() {
     assert_eq!(r.get(), 9);
 }
 
+struct Fallible(u8);
+
+impl vsdb::ValueEnDe for Fallible {
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
+        dst.push(self.0);
+        if self.0 == 255 {
+            return Err(vsdb::VsdbError::InvalidConfig {
+                detail: "invalid test value".into(),
+            });
+        }
+        Ok(())
+    }
+    fn decode_value(bytes: &[u8]) -> vsdb::Result<Self> {
+        Ok(Self(bytes[0]))
+    }
+}
+
 #[test]
 fn failed_guard_commit_keeps_existing_and_vacant_rows_intact() {
-    struct Fallible(u8);
-    impl vsdb::ValueEnDe for Fallible {
-        fn encode_value_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
-            dst.push(self.0);
-            if self.0 == 255 {
-                return Err(vsdb::VsdbError::InvalidConfig {
-                    detail: "invalid test value".into(),
-                });
-            }
-            Ok(())
-        }
-        fn decode_value(bytes: &[u8]) -> vsdb::Result<Self> {
-            Ok(Self(bytes[0]))
-        }
-    }
     common::setup();
     let mut m = Mapx::<u32, Fallible>::new();
     m.insert(&7, &Fallible(3));
@@ -178,35 +180,34 @@ fn update_propagates_stored_value_decode_error_before_callback() {
     );
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckedKey(u8);
+
+impl vsdb::KeyEnDe for CheckedKey {
+    fn encode_key_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
+        if self.0 == 0xff {
+            return Err(VsdbError::InvalidConfig {
+                detail: "rejected key".into(),
+            });
+        }
+        dst.push(self.0);
+        Ok(())
+    }
+    fn decode_key(bytes: &[u8]) -> vsdb::Result<Self> {
+        Ok(Self(bytes[0]))
+    }
+}
+
 #[test]
 fn fallible_typed_edits_propagate_key_encoding_errors() {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct CheckedKey(u8);
-    impl vsdb::KeyEnDe for CheckedKey {
-        fn encode_key_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
-            if self.0 == 0xff {
-                return Err(VsdbError::InvalidConfig {
-                    detail: "rejected key".into(),
-                });
-            }
-            dst.push(self.0);
-            Ok(())
-        }
-        fn decode_key(bytes: &[u8]) -> vsdb::Result<Self> {
-            Ok(Self(bytes[0]))
-        }
-    }
-
     common::setup();
-    let valid = UNIX_EPOCH + Duration::from_secs(1);
-    let pre_epoch = UNIX_EPOCH - Duration::from_secs(1);
+    let valid = FailingSerde(1);
+    let failing = FailingSerde(0xff);
 
-    let mut map = Mapx::<SystemTime, u32>::new();
+    let mut map = Mapx::<FailingSerde, u32>::new();
     map.insert(&valid, &10);
     assert!(matches!(
-        map.update(&pre_epoch, |_| panic!("callback must not run")),
+        map.update(&failing, |_| panic!("callback must not run")),
         Err(VsdbError::Encoding(_))
     ));
     assert_eq!(map.update(&valid, |v| *v += 5).unwrap(), Some(()));
@@ -234,10 +235,10 @@ fn fallible_typed_edits_propagate_key_encoding_errors() {
         None
     );
 
-    let mut dag = DagMap::<SystemTime, u32>::new(None);
+    let mut dag = DagMap::<FailingSerde, u32>::new(None);
     dag.insert(&valid, &20);
     assert!(matches!(
-        dag.update(&pre_epoch, |_| panic!("callback must not run")),
+        dag.update(&failing, |_| panic!("callback must not run")),
         Err(VsdbError::Encoding(_))
     ));
     assert_eq!(dag.get(&valid), Some(20));
@@ -254,4 +255,140 @@ fn fallible_typed_edits_propagate_key_encoding_errors() {
         custom_dag.update(&CheckedKey(0xff), |_| panic!("callback must not run")),
         Err(VsdbError::InvalidConfig { .. })
     ));
+}
+
+/// Both opt-in codecs propagate a real postcard error for the sentinel byte.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
+struct FailingSerde(u8);
+
+impl serde::Serialize for FailingSerde {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if self.0 == 0xff {
+            return Err(<S::Error as serde::ser::Error>::custom(
+                "test serialization rejected",
+            ));
+        }
+        serializer.serialize_u8(self.0)
+    }
+}
+
+vsdb::impl_canonical_key!(FailingSerde);
+vsdb::impl_lossless_value!(FailingSerde);
+
+#[test]
+fn infallible_insertion_panics_on_codec_failure() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    common::setup();
+    let mut map = Mapx::<u32, FailingSerde>::new();
+    map.insert(&1, &FailingSerde(1));
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| { map.insert(&2, &FailingSerde(0xff)) }))
+            .is_err()
+    );
+    assert_eq!(map.get(&1), Some(FailingSerde(1)));
+    assert!(!map.contains_key(&2));
+
+    let mut ord = MapxOrd::<u32, FailingSerde>::new();
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| { ord.insert(&2, &FailingSerde(0xff)) }))
+            .is_err()
+    );
+
+    let mut raw = MapxOrdRawKey::<FailingSerde>::new();
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            raw.insert(b"k", &FailingSerde(0xff))
+        }))
+        .is_err()
+    );
+
+    let mut dag_raw = DagMapRawKey::<FailingSerde>::new(None);
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            dag_raw.insert(b"k", &FailingSerde(0xff))
+        }))
+        .is_err()
+    );
+
+    let mut dag = DagMap::<u32, FailingSerde>::new(None);
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| { dag.insert(&1, &FailingSerde(0xff)) }))
+            .is_err()
+    );
+
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            Orphan::new(FailingSerde(0xff));
+        }))
+        .is_err()
+    );
+
+    let mut keyed = Mapx::<FailingSerde, u32>::new();
+    keyed.insert(&FailingSerde(1), &1);
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            keyed.insert(&FailingSerde(0xff), &1)
+        }))
+        .is_err()
+    );
+    assert_eq!(keyed.get(&FailingSerde(1)), Some(1));
+    // The rejected key was never stored, so only the original row remains.
+    // Querying the sentinel would serialize it again and panic, so count the
+    // surviving rows instead.
+    assert_eq!(keyed.iter().count(), 1);
+}
+
+#[test]
+fn owned_key_view_lookups_panic_on_key_codec_failure() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    common::setup();
+    let mut map = Mapx::<FailingSerde, u32>::new();
+    map.insert(&FailingSerde(1), &10);
+    let view = map.read_view();
+    assert_eq!(view.get(&FailingSerde(1)), Some(10));
+    assert!(view.contains_key(&FailingSerde(1)));
+    assert!(catch_unwind(AssertUnwindSafe(|| view.get(&FailingSerde(0xff)))).is_err());
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| view.contains_key(&FailingSerde(0xff))))
+            .is_err()
+    );
+}
+
+#[test]
+fn guard_write_back_failures_panic_on_drop_and_retain_stored_state() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    common::setup();
+    let mut map = Mapx::<u32, FailingSerde>::new();
+    map.insert(&1, &FailingSerde(3));
+
+    // Dirty occupied guard: the drop-driven write-back panics and the
+    // previously stored bytes survive.
+    let dropped = catch_unwind(AssertUnwindSafe(|| {
+        let mut guard = map.get_mut(&1).unwrap();
+        guard.0 = 0xff;
+    }));
+    assert!(dropped.is_err());
+    assert_eq!(map.get(&1), Some(FailingSerde(3)));
+
+    // Vacant guard: the failed insert is not published.
+    let dropped = catch_unwind(AssertUnwindSafe(|| {
+        drop(map.entry(&9).or_insert(FailingSerde(0xff)));
+    }));
+    assert!(dropped.is_err());
+    assert!(!map.contains_key(&9));
+
+    // Explicit commit reports the error instead of panicking.
+    let error = map
+        .entry(&10)
+        .or_insert(FailingSerde(0xff))
+        .commit()
+        .unwrap_err();
+    assert!(matches!(error, VsdbError::Encoding(_)));
+    assert!(!map.contains_key(&10));
 }

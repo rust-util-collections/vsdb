@@ -281,20 +281,67 @@ pub(crate) use parse_prefix;
 
 #[inline(always)]
 fn gen_data_dir() -> io::Result<PathBuf> {
-    let d = env::var_os(BASE_DIR_VAR)
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".vsdb")))
-        .unwrap_or_else(|| {
-            let mut p = env::temp_dir();
-            p.push(format!(".vsdb_{}", std::process::id()));
-            eprintln!(
-                "vsdb: neither VSDB_BASE_DIR nor HOME is set; \
-                 using temporary directory {} (data will not persist across restarts)",
-                p.display()
-            );
-            p
-        });
-    absolute_base_dir(&d)
+    if let Some(base) = env::var_os(BASE_DIR_VAR) {
+        return absolute_base_dir(Path::new(&base));
+    }
+    if let Some(home) = env::var_os("HOME") {
+        return absolute_base_dir(&PathBuf::from(home).join(".vsdb"));
+    }
+    // Allocate the fallback exclusively and privately: a PID-only name could
+    // be reused by an exec'd restart or pre-created (even as a symlink) by a
+    // local user sharing the temporary directory. Resolve a possibly
+    // relative temporary directory before creating the child so the cached
+    // path names the directory that was created even if another thread
+    // changes the working directory in between.
+    let parent = absolute_base_dir(&env::temp_dir())?;
+    let dir = create_private_fallback_dir(&parent)?;
+    eprintln!(
+        "vsdb: neither VSDB_BASE_DIR nor HOME is set; \
+         using private temporary directory {} (it is not reused across \
+         restarts and remains after exit unless removed)",
+        dir.display()
+    );
+    absolute_base_dir(&dir)
+}
+
+/// Creates a new, uniquely named directory under `parent` with owner-only
+/// permissions on Unix.
+fn create_private_fallback_dir(parent: &Path) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        // Use OS randomness rather than the thread-local generator: base-dir
+        // selection can run inside a TLS finalizer, where `rand::random`
+        // may panic because its generator is already destroyed.
+        let mut random = [0u8; 8];
+        vsdb_os_random_bytes(&mut random).map_err(|error| match error {
+            VsdbError::Io(error) => error,
+            other => io::Error::other(other),
+        })?;
+        let candidate =
+            parent.join(format!(".vsdb_{pid}_{:016x}", u64::from_le_bytes(random)));
+        match create_private_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "vsdb: could not allocate a unique temporary base directory",
+    ))
+}
+
+/// Exclusively creates `path` as a directory. An existing file, directory or
+/// symlink causes `AlreadyExists`; nothing is followed or modified.
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().create(path)
 }
 
 fn absolute_base_dir(path: &Path) -> io::Result<PathBuf> {
@@ -344,15 +391,19 @@ pub fn vsdb_get_system_dir() -> &'static Path {
 }
 
 /// Returns the directory selected by [`vsdb_configure`]. Without explicit
-/// configuration, it uses `VSDB_BASE_DIR`, then `$HOME/.vsdb`, then a
-/// per-process temporary directory.
+/// configuration, it uses `VSDB_BASE_DIR`, then `$HOME/.vsdb`, then a fresh
+/// private `0700` directory under the system temporary directory. The
+/// fallback is unique to the process, is not reused across restarts, and
+/// remains on disk after exit unless the application removes it.
 /// Calling it freezes configuration so a subsequent [`vsdb_configure`] call
 /// returns [`VsdbError::BaseDirFrozen`].
 ///
 /// # Panics
 ///
 /// Panics when a relative base directory cannot be resolved against the
-/// current working directory, for example after that directory was removed.
+/// current working directory (for example after that directory was removed),
+/// or when the temporary fallback directory cannot be created (missing
+/// temporary directory, denied permissions, or exhausted name attempts).
 /// Fallible constructors resolve the same configured root without panicking.
 #[inline(always)]
 pub fn vsdb_get_base_dir() -> PathBuf {
@@ -499,8 +550,10 @@ pub(crate) fn vsdb_freeze_base_dir() {
 /// namespace and every non-default namespace opened through a restored
 /// handle. Call it before any other VSDB API; without it the base directory
 /// comes from the `VSDB_BASE_DIR` environment variable (read, never
-/// written) or defaults to `$HOME/.vsdb`. Relative roots are resolved against
-/// the working directory when selected and stay anchored there.
+/// written), then defaults to `$HOME/.vsdb`, then to a fresh private `0700`
+/// directory under the system temporary directory that is not reused across
+/// restarts and remains after exit. Relative roots are resolved against the
+/// working directory when selected and stay anchored there.
 ///
 /// Read-only mode opens only complete existing datasets. Reads and in-memory
 /// WAL recovery are supported without filesystem changes. Fallible write
@@ -621,6 +674,149 @@ mod tests {
         let was_set = FAIL_OS_RANDOMNESS.with(|flag| flag.replace(true));
         assert!(!was_set, "OS randomness failure already injected");
         OsRandomFailureGuard
+    }
+
+    #[test]
+    fn private_fallback_dirs_are_unique_private_and_empty() {
+        let parent =
+            env::temp_dir().join(format!("vsdb-private-{}", rand::random::<u128>()));
+        fs::create_dir_all(&parent).unwrap();
+        let first = create_private_fallback_dir(&parent).unwrap();
+        let second = create_private_fallback_dir(&parent).unwrap();
+        assert_ne!(first, second);
+        for dir in [&first, &second] {
+            assert!(dir.starts_with(&parent));
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "group/other bits set: {mode:o}");
+            }
+        }
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn private_dir_creation_leaves_existing_entries_untouched() {
+        let parent =
+            env::temp_dir().join(format!("vsdb-collision-{}", rand::random::<u128>()));
+        fs::create_dir_all(&parent).unwrap();
+
+        let file = parent.join("file");
+        fs::write(&file, b"keep").unwrap();
+        assert_eq!(
+            create_private_dir(&file).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+
+        let dir = parent.join("dir");
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(
+            create_private_dir(&dir).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = parent.join("target");
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("data"), b"keep").unwrap();
+            let link = parent.join("link");
+            symlink(&target, &link).unwrap();
+            assert_eq!(
+                create_private_dir(&link).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read_link(&link).unwrap(), target);
+            assert_eq!(fs::read(target.join("data")).unwrap(), b"keep");
+        }
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn fallback_selection_is_cached_and_process_scoped() {
+        use std::process::Command;
+
+        const PROBE: &str = "VSDB_FALLBACK_SELECTION_PROBE";
+        if env::var_os(PROBE).is_some() {
+            let first = vsdb_try_get_base_dir().unwrap();
+            let second = vsdb_try_get_base_dir().unwrap();
+            assert_eq!(first, second);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&first).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0);
+            }
+            return;
+        }
+
+        // Resolve to an absolute path so it matches the child's absolute
+        // fallback even when the inherited temporary directory is relative.
+        let parent = std::path::absolute(
+            env::temp_dir().join(format!("vsdb-fallback-{}", rand::random::<u128>())),
+        )
+        .unwrap();
+        fs::create_dir_all(&parent).unwrap();
+        // Identify each child's selected directory from the test-owned parent
+        // instead of parsing child stdout: `display()` would lose non-UTF-8
+        // bytes and libtest may prefix the reported line.
+        let entries = || -> Vec<PathBuf> {
+            fs::read_dir(&parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect()
+        };
+        let mut reported = Vec::new();
+        for _ in 0..2 {
+            let before = entries();
+            let out = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "common::tests::fallback_selection_is_cached_and_process_scoped",
+                    "--nocapture",
+                ])
+                .env_remove("VSDB_BASE_DIR")
+                .env_remove("HOME")
+                // `env::temp_dir` reads TMPDIR on Unix and TMP/TEMP on
+                // Windows; set every variable so the child selects this
+                // test-owned parent on each supported platform.
+                .env("TMPDIR", &parent)
+                .env("TMP", &parent)
+                .env("TEMP", &parent)
+                .env(PROBE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "child failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let mut created: Vec<PathBuf> = entries()
+                .into_iter()
+                .filter(|path| !before.contains(path))
+                .collect();
+            assert_eq!(
+                created.len(),
+                1,
+                "child must create exactly one fallback directory"
+            );
+            reported.push(created.pop().unwrap());
+        }
+        assert_ne!(reported[0], reported[1]);
+        for dir in &reported {
+            assert!(dir.starts_with(&parent));
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        }
+        for dir in reported {
+            fs::remove_dir_all(dir).unwrap();
+        }
+        fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]

@@ -1731,6 +1731,180 @@ mod mpt_proof_tests {
     }
 }
 
+mod absence_proof_disclosure {
+    use crate::trie::{MptCalc, MptProof, SmtCalc, SmtProof};
+
+    #[test]
+    fn smt_conflicting_leaf_discloses_its_value() {
+        let mut smt = SmtCalc::new();
+        smt.insert(b"alpha", b"SECRET-A").unwrap();
+        smt.insert(b"beta", b"SECRET-B").unwrap();
+        let root = smt.root_hash();
+
+        let mut conflict = None;
+        for i in 0u32..1000 {
+            let key = i.to_be_bytes();
+            let proof = smt.prove(&key).unwrap();
+            if let Some((kh, _)) = &proof.leaf
+                && *kh != proof.key_hash
+            {
+                conflict = Some((key, proof));
+                break;
+            }
+        }
+        let (key, proof) = conflict.expect("no conflicting-leaf proof found");
+        assert_eq!(proof.value(), None);
+        let (_, disclosed) = proof.leaf.clone().unwrap();
+        assert!(
+            [b"SECRET-A".as_slice(), b"SECRET-B"].contains(&disclosed.as_slice()),
+            "the conflict leaf carries another stored value"
+        );
+
+        let decoded = SmtProof::from_bytes(&proof.to_bytes().unwrap()).unwrap();
+        assert_eq!(decoded.value(), None);
+        assert_eq!(
+            decoded.leaf.as_ref().map(|(_, value)| value.as_slice()),
+            Some(disclosed.as_slice())
+        );
+        assert!(SmtCalc::verify_proof(&root, &key, &decoded).unwrap());
+    }
+
+    #[test]
+    fn mpt_conflicting_leaf_discloses_its_value() {
+        let mut trie = MptCalc::new();
+        trie.insert(b"abcd", b"SECRET-ABCD").unwrap();
+        let root = trie.root_hash();
+
+        let absent = b"abce";
+        let proof = trie.prove(absent).unwrap();
+        assert_eq!(proof.value(), None);
+        assert!(
+            proof.nodes().iter().any(|node| node
+                .windows(b"SECRET-ABCD".len())
+                .any(|window| window == b"SECRET-ABCD")),
+            "the conflict leaf carries its stored value"
+        );
+
+        let decoded = MptProof::from_bytes(&proof.to_bytes().unwrap()).unwrap();
+        assert_eq!(decoded.value(), None);
+        assert!(MptCalc::verify_proof(&root, absent, &decoded).unwrap());
+    }
+
+    #[test]
+    fn mpt_branch_on_a_visited_path_discloses_its_value() {
+        let mut trie = MptCalc::new();
+        trie.insert(b"ab", b"SECRET-AB").unwrap();
+        trie.insert(b"abcd", b"SECRET-ABCD").unwrap();
+        let root = trie.root_hash();
+
+        let absent = b"abzz";
+        let proof = trie.prove(absent).unwrap();
+        assert_eq!(proof.value(), None);
+        assert!(
+            proof.nodes().iter().any(|node| node
+                .windows(b"SECRET-AB".len())
+                .any(|window| window == b"SECRET-AB")),
+            "a visited branch carries the shorter key's stored value"
+        );
+
+        let decoded = MptProof::from_bytes(&proof.to_bytes().unwrap()).unwrap();
+        assert_eq!(decoded.value(), None);
+        assert!(MptCalc::verify_proof(&root, absent, &decoded).unwrap());
+    }
+}
+
+mod proof_transport_bounds {
+    use crate::{
+        VsdbError,
+        trie::{MAX_MPT_KEY_LEN, MptCalc, MptProof, SmtProof},
+    };
+
+    const MAX_MPT_NODES: usize = 2 * MAX_MPT_KEY_LEN + 1;
+    const MAX_SMT_SIBLINGS: usize = 256;
+
+    fn mpt_with_nodes(count: usize) -> MptProof {
+        MptProof {
+            key: b"key".to_vec(),
+            value: None,
+            nodes: vec![Vec::new(); count],
+        }
+    }
+
+    fn smt_with_siblings(count: usize) -> SmtProof {
+        SmtProof {
+            key_hash: [0; 32],
+            leaf: None,
+            siblings: vec![[0; 32]; count],
+        }
+    }
+
+    #[test]
+    fn mpt_node_count_is_bounded_through_both_decoders() {
+        let at_limit = mpt_with_nodes(MAX_MPT_NODES).to_bytes().unwrap();
+        assert_eq!(
+            MptProof::from_bytes(&at_limit).unwrap().nodes().len(),
+            MAX_MPT_NODES
+        );
+        assert_eq!(
+            postcard::from_bytes::<MptProof>(&at_limit)
+                .unwrap()
+                .nodes()
+                .len(),
+            MAX_MPT_NODES
+        );
+
+        let over = mpt_with_nodes(MAX_MPT_NODES + 1).to_bytes().unwrap();
+        assert!(matches!(
+            MptProof::from_bytes(&over),
+            Err(VsdbError::Encoding(_))
+        ));
+        assert!(postcard::from_bytes::<MptProof>(&over).is_err());
+    }
+
+    #[test]
+    fn smt_sibling_count_is_bounded_through_both_decoders() {
+        let at_limit = smt_with_siblings(MAX_SMT_SIBLINGS).to_bytes().unwrap();
+        assert_eq!(
+            SmtProof::from_bytes(&at_limit).unwrap().siblings.len(),
+            MAX_SMT_SIBLINGS
+        );
+        assert_eq!(
+            postcard::from_bytes::<SmtProof>(&at_limit)
+                .unwrap()
+                .siblings
+                .len(),
+            MAX_SMT_SIBLINGS
+        );
+
+        let over = smt_with_siblings(MAX_SMT_SIBLINGS + 1).to_bytes().unwrap();
+        assert!(matches!(
+            SmtProof::from_bytes(&over),
+            Err(VsdbError::Encoding(_))
+        ));
+        assert!(postcard::from_bytes::<SmtProof>(&over).is_err());
+    }
+
+    #[test]
+    fn mpt_absence_proof_for_an_over_limit_key_round_trips() {
+        let mut trie = MptCalc::new();
+        let mut k1 = vec![0xAA; MAX_MPT_KEY_LEN];
+        let mut k2 = vec![0xAA; MAX_MPT_KEY_LEN];
+        k1[MAX_MPT_KEY_LEN - 1] = 0xA0;
+        k2[MAX_MPT_KEY_LEN - 1] = 0xA1;
+        trie.insert(&k1, b"v1").unwrap();
+        trie.insert(&k2, b"v2").unwrap();
+        let root = trie.root_hash();
+
+        let absent = vec![0xAB; MAX_MPT_KEY_LEN + 1];
+        assert_eq!(absent.len(), 1_025);
+        let proof = trie.prove(&absent).unwrap();
+        assert_eq!(proof.value(), None);
+        let decoded = MptProof::from_bytes(&proof.to_bytes().unwrap()).unwrap();
+        assert_eq!(decoded.key(), absent.as_slice());
+        assert!(MptCalc::verify_proof(&root, &absent, &decoded).unwrap());
+    }
+}
+
 mod mpt_stack_tests {
     use crate::trie::{MAX_MPT_KEY_LEN, MptCalc};
     use std::thread;

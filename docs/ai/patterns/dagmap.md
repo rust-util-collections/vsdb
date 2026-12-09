@@ -19,6 +19,10 @@
   parent and edge before clearing storage reached through a registry entry.
   A stale index entry may be removed locally. Parentless roots and nodes
   owned by another parent keep their data.
+- `is_dead()` must read metadata, child-edge rows and live local rows from
+  one committed snapshot. Separate reads can observe a child attached after
+  an empty-edge read and the last value removed before a later value scan,
+  reporting a state no commit ever contained.
 - Authenticate fallback reads, read an entire lineage from one committed
   snapshot, and guard parent chains against cycles.
   Check the magic and DAG id before decoding the rest of a node. A foreign

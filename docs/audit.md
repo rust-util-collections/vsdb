@@ -10,7 +10,7 @@
 
 ## Open
 
-*None.*
+_No open findings._
 
 ---
 
@@ -24,50 +24,34 @@
 ---
 
 ### [MEDIUM] platform support: memory-sizing constants overflow on 32-bit targets
-
-- **Where**: `core/src/common/engine/mmdb.rs` (`effective_mem_budget_semantics`) and `tools/dev/legacy_budget.rs` (`parse_cgroup_limit`).
-- **What**: The budget test expects `64 * G` bytes in a `usize`. The shared benchmark helper uses `1usize << 60` when interpreting a cgroup limit. These expressions overflow on 32-bit targets.
-- **Reason**: Both expressions fit on the supported `x86_64` and `aarch64` targets. See the [platform policy](ai/compatibility-policy.md#supported-architectures).
+- **Where**: `core/src/common/engine/mmdb.rs:1951` (`effective_mem_budget_semantics`); `tools/dev/legacy_budget.rs:99,175-182,202-205` (`parse_cgroup_limit` and tests).
+- **What**: The budget test expects 64 GiB in `usize`, the helper uses `1usize << 60`, and its live test evaluates 4, 8 and 16 GiB as `usize`. These overflow on 32-bit targets such as `i686-unknown-linux-gnu`.
+- **Reason**: These expressions fit on the supported `x86_64` and `aarch64` architectures. See the [platform policy](ai/compatibility-policy.md#supported-architectures).
 
 ---
 
 ### [LOW] engine: lazy-delete auto-sweep threshold stays disabled
-- **Where**: `core/src/common/engine/mmdb.rs` (`mmdb_open`), mmdb `DbOptions::lazy_delete_compaction_threshold`
-- **What**: The default threshold is zero. `Namespace::flush()` flushes memtables and can drain a full L0, but VSDB never requests a dead-key sweep. Registered keys are reclaimed during organic level compaction while the process remains open; a restart loses registrations for rows that compaction has yet to rewrite.
-- **Reason**: Enabling automatic sweeps rewrites populated levels and consumes I/O even on a store with no organic compaction debt. MMDB releases the DB mutex while building SSTs. Unreachable B+ tree pages do not affect reads and are dropped as subsequent writes trigger normal compaction. [MMDB 6.0.1 sweep semantics](https://github.com/rust-util-collections/mmdb/blob/80b635a8926ec75fcfb1c9e734940688de30ad2a/src/db.rs#L2812-L2826)
+- **Where**: `core/src/common/engine/mmdb.rs` (`mmdb_open`); MMDB `DbOptions::lazy_delete_compaction_threshold`.
+- **What**: The caret requirement `mmdb = "6.0.7"` resolved to MMDB 6.0.11, whose default threshold is zero; `mmdb_open` does not override it. Organic compaction reclaims registered keys while open, but restart loses registrations for rows not yet rewritten.
+- **Reason**: Automatic sweeps rewrite populated levels and consume I/O even without organic compaction debt. Unreachable B+ tree pages do not affect reads. Compaction can reclaim registered keys before restart; registrations lost on restart are not automatically recovered.
 
 ---
 
 ### [LOW] engine: budget decisions are not logged at startup
-- **Where**: `core/src/common/engine/mmdb.rs` (`MEM_BUDGET`)
-- **What**: Startup does not report which configuration source selected the budget. Public callers can inspect the derived cache capacities and per-shard write-buffer sizes via `Namespace::memory_usage()`.
-- **Reason**: `vsdb_core` has no logging facade and is a library; unconditional stderr output from a storage engine is worse than silence. Revisit if a workspace-wide logging facade is adopted.
+- **Where**: `core/src/common/engine/mmdb.rs:1636` (`MEM_BUDGET`); `core/src/common/mod.rs:290`.
+- **What**: Startup silently selects the memory budget. The separate missing-base warning concerns a configuration that changes the data location. Callers can inspect derived capacities through `Namespace::memory_usage()` at `core/src/common/namespace.rs:1438`.
+- **Reason**: `vsdb_core` is a library without a logging facade. Unconditional stderr output for normal budget selection would be noise; revisit if a workspace-wide facade is adopted.
 
 ---
 
 ### [LOW] benches: fixtures and persisted state are not isolated from measured work
-- **Where**: `core/benches/units/batch_write.rs` (`single_inserts`), `strata/benches/versioned.rs` (`single_branch_crud` remove bench, `gc_bench`), `strata/benches/units/concurrent.rs`, `strata/benches/slotdex.rs` (`slot_write`, `slot_growth_checks`), `strata/benches/trie_bench.rs`, `strata/benches/vecdex.rs` (`bench_insert`, `bench_insert_batch`)
-- **What**: Measured routines mix fixture work and cleanup with the operation
-  under test. `strata/benches/vecdex.rs` times `clear()` inside both insert
-  benches, and `bench_insert` also generates each vector in the measured
-  routine. `strata/benches/slotdex.rs` clears after the timed loops in
-  `slot_write`, but `slot_growth_checks` times `clear()` inside its
-  `batch_10000_and_clear` iteration. `strata/benches/versioned.rs` restores
-  its remove fixture with `discard` inside the per-sample batch loop before
-  timing, while `gc_bench` times an already-cleaned graph after warmup.
-  `core/benches/units/batch_write.rs` creates a fresh map per iteration and
-  drops it without wiping its rows. The concurrent write benches drop worker
-  fixtures after timing. `concurrent_independent_writes` and
-  `concurrent_mixed_read_write` reuse maps across thread-count runs;
-  `concurrent_cloned_map_writes` and `concurrent_shadow_hotspot_writes` leave
-  populated prefixes behind after each sample. Trie benches rebuild fixtures
-  inside some timed calls.
-- **Reason**: These affect benchmark interpretation and disk usage. `make bench` removes its scratch directory when the run ends, but later samples still run against the accumulated state. Changing fixture setup and reset would change the workloads and requires separate benchmark validation.
+- **Where**: `core/benches/units/batch_write.rs`, `basic_mapx_raw.rs`; `strata/benches/units/basic_mapx.rs`, `basic_mapx_ord.rs`, `batch_vs_normal.rs`, `concurrent.rs`; `strata/benches/versioned.rs`, `slotdex.rs`, `trie_bench.rs`, `vecdex.rs`.
+- **What**: Some measured routines include fixture construction or cleanup, and several reuse maps while accumulating rows. The core batch-write benchmark creates a fresh map per timed iteration and drops it without wiping rows. Some concurrent benches reuse maps across thread counts; others leave populated prefixes after samples. VecDex insert benches time `clear()` and one generates vectors; SlotDex batch timing includes cleanup and `slot_write` accumulates entries. Trie remove benches construct fixtures inside timed closures. Versioned GC repeatedly verifies a graph already cleaned before timing; its separate remove fixture is restored before timing.
+- **Reason**: These choices affect interpretation and disk usage. `make bench` removes its scratch directory afterward, but samples can still see accumulated state. Changing the workloads requires separate benchmark validation.
 
 ---
 
 ### [LOW] evaluations: the stock geometry probe prints shared-cache capacities without asserting them
-
 - **Where**: `docs/evaluations/v18-tree-v5/stock/geometry.rs` (`main`)
 - **What**: The stock tree report says the probe confirmed 16 shards, a 16 MiB shard write buffer, four immutable generations and 268,435,456 bytes for each shared cache store. The probe asserts only the first three; the segmented and overflow capacities are printed, so a capacity change still exits successfully.
 - **Reason**: The probe's printed geometry is recorded in `stock/host.json` under `final_observed_geometry`, and that receipt carries the probe's SHA-256. Adding assertions would change the recorded probe identity and invalidate the historical evidence it documents. The probe is a reproduction aid for a named revision, not a live workspace gate.

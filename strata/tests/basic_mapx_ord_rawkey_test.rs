@@ -7,6 +7,7 @@ use vsdb::{ValueEnDe, basic::mapx_ord_rawkey::MapxOrdRawKey};
 struct SampleBlock {
     data: Vec<u8>,
 }
+vsdb::impl_lossless_value!(SampleBlock);
 
 fn gen_sample(bytes: &[u8]) -> SampleBlock {
     SampleBlock {

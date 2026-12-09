@@ -76,6 +76,13 @@ fn decode<V: ValueEnDe>(bytes: Vec<u8>) -> V {
     V::decode_value(&bytes).expect("vsdb: decode value")
 }
 impl<K: KeyEnDe, V: ValueEnDe> MapxReadView<'_, K, V> {
+    /// Reads and decodes a value at the captured snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an owned key cannot be serialized, if a storage read fails,
+    /// or if the stored value cannot be decoded. A borrowed fixed-array slice
+    /// with the wrong length returns `None` without serializing.
     pub fn get<Q: ?Sized>(&self, key: &Q) -> Option<V>
     where
         K: KeyLookup<Q>,
@@ -87,6 +94,13 @@ impl<K: KeyEnDe, V: ValueEnDe> MapxReadView<'_, K, V> {
         })
         .flatten()
     }
+    /// Reports key presence at the captured snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an owned key cannot be serialized or if the storage
+    /// existence check fails. A borrowed fixed-array slice with the wrong
+    /// length reports `false` without serializing.
     pub fn contains_key<Q: ?Sized>(&self, key: &Q) -> bool
     where
         K: KeyLookup<Q>,

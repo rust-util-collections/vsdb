@@ -14,8 +14,13 @@ vsdb_configure(VsdbOptions::new("/srv/my-app/vsdb")).unwrap();
 
 Without explicit configuration the process opens for writing. The base path
 comes from `VSDB_BASE_DIR`, then `$HOME/.vsdb`.
-If neither variable is available, VSDB falls back to a per-process temporary
-path. For an existing read-only dataset, use
+If neither variable is available, VSDB exclusively creates a new uniquely
+named directory under the system temporary directory with owner-only
+permissions on Unix. That fallback is selected once per process and is not
+reused by a later process, so an `exec` restart opens a different, empty
+universe. The directory and its files are not removed automatically when the
+process exits; delete it when the application no longer needs it. For an
+existing read-only dataset, use
 `VsdbOptions::read_only(path)`. See the [read-only deployment guide](../../docs/read-only.md).
 
 Use `VsdbOptions::with_mem_budget_mb` on the options for the default

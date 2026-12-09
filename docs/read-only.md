@@ -101,5 +101,8 @@ initialization to resume. Once the ready marker is durable and its engine
 layout is valid, the initializer is optional.
 
 Both open modes check the shard layout. VerMap can validate its reference graph in memory
-with `verify_and_gc()`. Restoring a branch-name index that needs writable
-repair returns `VsdbError::Corrupt`. [Initialization and format checks](namespaces.md#initialization-and-format-checks) · [VerMap recovery](../strata/docs/versioned.md#durability-and-recovery)
+with `verify_and_gc()`. Read-only verification never publishes deletions:
+it reports `removed_commits == 0` and leaves unreachable commit rows and
+their objects in place, while `live_commits` still describes the reachable
+graph. Restoring a branch-name index that needs writable repair returns
+`VsdbError::Corrupt`. [Initialization and format checks](namespaces.md#initialization-and-format-checks) · [VerMap recovery](../strata/docs/versioned.md#durability-and-recovery)

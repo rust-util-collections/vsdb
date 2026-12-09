@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize, de};
 use std::{
     cmp::Ordering,
+    fmt,
     iter::Sum,
     ops::{Add, Div, Mul, Neg, Sub},
 };
@@ -158,7 +159,7 @@ pub trait MetricSearch<S: Scalar> {
 /// Selecting through `MetricKind` costs one enum dispatch per public search; the distance loops themselves stay the statically
 /// monomorphized implementations of [`L2`], [`Cosine`], and
 /// [`InnerProduct`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MetricKind {
     /// Euclidean (L2) squared distance — [`L2`].
     #[default]
@@ -167,6 +168,118 @@ pub enum MetricKind {
     Cosine,
     /// Negated inner product — [`InnerProduct`].
     InnerProduct,
+}
+
+impl MetricKind {
+    /// Persisted postcard variant tags. These are wire contracts; a new
+    /// metric needs a new tag rather than reordered variants.
+    const WIRE_TAGS: &'static [&'static str] = &["L2", "Cosine", "InnerProduct"];
+}
+
+impl Serialize for MetricKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (tag, name) = match self {
+            Self::L2 => (0, "L2"),
+            Self::Cosine => (1, "Cosine"),
+            Self::InnerProduct => (2, "InnerProduct"),
+        };
+        serializer.serialize_unit_variant("MetricKind", tag, name)
+    }
+}
+
+/// A metric variant identifier accepted either as the frozen postcard tag
+/// (a `u32`) or as the variant name emitted by self-describing formats.
+struct VariantId(u32);
+
+impl VariantId {
+    fn metric<E: de::Error>(self) -> Result<MetricKind, E> {
+        match self.0 {
+            0 => Ok(MetricKind::L2),
+            1 => Ok(MetricKind::Cosine),
+            2 => Ok(MetricKind::InnerProduct),
+            other => Err(de::Error::custom(format!(
+                "unknown VecDex metric tag {other}"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for VariantId {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        use serde::de::{Error, Visitor};
+        struct IdentifierVisitor;
+        impl Visitor<'_> for IdentifierVisitor {
+            type Value = VariantId;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a VecDex metric variant tag or name")
+            }
+
+            fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
+                u32::try_from(value)
+                    .map(VariantId)
+                    .map_err(|_| E::custom(format!("unknown VecDex metric tag {value}")))
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "L2" => Ok(VariantId(0)),
+                    "Cosine" => Ok(VariantId(1)),
+                    "InnerProduct" => Ok(VariantId(2)),
+                    other => Err(E::custom(format!(
+                        "unknown VecDex metric variant {other:?}"
+                    ))),
+                }
+            }
+
+            fn visit_bytes<E: Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                match value {
+                    b"L2" => Ok(VariantId(0)),
+                    b"Cosine" => Ok(VariantId(1)),
+                    b"InnerProduct" => Ok(VariantId(2)),
+                    other => Err(E::custom(format!(
+                        "unknown VecDex metric variant {:?}",
+                        String::from_utf8_lossy(other)
+                    ))),
+                }
+            }
+        }
+        // Enumerate access supplies a variant identifier. Postcard forwards
+        // its numeric tag through `deserialize_identifier`, and
+        // self-describing formats supply the variant name. Calling
+        // `deserialize_any` instead would break non-self-describing formats
+        // that reject it, as the derived enum implementation does not.
+        deserializer.deserialize_identifier(IdentifierVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for MetricKind {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        use serde::de::{EnumAccess, VariantAccess, Visitor};
+        struct MetricVisitor;
+        impl<'de> Visitor<'de> for MetricVisitor {
+            type Value = MetricKind;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a VecDex distance metric")
+            }
+
+            fn visit_enum<A: EnumAccess<'de>>(
+                self,
+                data: A,
+            ) -> Result<Self::Value, A::Error> {
+                let (tag, variant): (VariantId, _) = data.variant()?;
+                let metric = tag.metric()?;
+                variant.unit_variant()?;
+                Ok(metric)
+            }
+        }
+        deserializer.deserialize_enum("MetricKind", MetricKind::WIRE_TAGS, MetricVisitor)
+    }
 }
 
 impl<S: Scalar> DistanceMetric<S> for MetricKind {

@@ -43,7 +43,7 @@ pub struct Orphan<T> {
     inner: MapxOrdRawKey<T>,
 }
 
-impl<T> Serialize for Orphan<T> {
+impl<T: ValueEnDe> Serialize for Orphan<T> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -68,7 +68,7 @@ impl<T> Orphan<T> {
     }
 }
 
-impl<'de, T> Deserialize<'de> for Orphan<T> {
+impl<'de, T: ValueEnDe> Deserialize<'de> for Orphan<T> {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -91,6 +91,11 @@ where
     ///
     /// The initial value is encoded inside `ns`'s scope so a codec that
     /// creates nested collections observes the requested placement.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the value cannot be serialized, if the map is in read-only
+    /// mode, or if the engine rejects the write.
     pub fn new_in(ns: &Namespace, v: T) -> Self {
         ns.scope(|| Self::new_with_inner(MapxOrdRawKey::new_in(ns), v))
     }
@@ -121,6 +126,10 @@ where
     /// — the cross-namespace form of `Clone` (mirroring
     /// [`new`](Self::new) vs [`new_in`](Self::new_in)).
     ///
+    /// If the stored value is itself a serialized collection handle, the copy
+    /// preserves its bytes, so the copied value still names the source child.
+    /// Copy that nested collection explicitly for independent storage.
+    ///
     /// # Errors
     ///
     /// If an engine-level write fails.
@@ -136,6 +145,11 @@ where
     }
 
     /// Creates a new `Orphan` with an initial value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the value cannot be serialized, if the map is in read-only
+    /// mode, or if the engine rejects the write.
     pub fn new(v: T) -> Self {
         Self::new_with_inner(MapxOrdRawKey::new(), v)
     }
@@ -155,6 +169,11 @@ where
     }
 
     /// Sets the inner value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the value cannot be serialized, if the map is in read-only
+    /// mode, or if the engine rejects the write.
     pub fn set_value(&mut self, v: &T) {
         self.inner.insert([], v);
     }
@@ -236,6 +255,18 @@ where
     }
 }
 
+// Nested handles are values in their own right. The codec reuses the handle's
+// v19 serialization and namespace-aware restoration.
+impl<T: ValueEnDe> crate::common::ende::PostcardValueSerde for Orphan<T> {}
+impl<T: ValueEnDe> ValueEnDe for Orphan<T> {
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
+    }
+}
+
 impl<T> Clone for Orphan<T> {
     fn clone(&self) -> Self {
         Self {
@@ -245,6 +276,12 @@ impl<T> Clone for Orphan<T> {
 }
 
 impl<T: Default + ValueEnDe> Default for Orphan<T> {
+    /// Creates an orphan holding `T::default()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the default value cannot be serialized, if the map is in
+    /// read-only mode, or if the engine rejects the write.
     fn default() -> Self {
         let mut hdr = MapxOrdRawKey::new();
         hdr.insert([], &T::default());
@@ -396,6 +433,12 @@ impl_ops!(@Neg, neg, -);
 /// destructor — writes back normally, and a panic the caller catches while
 /// the guard remains alive cannot be observed, so its later drop writes the
 /// edit back.
+///
+/// # Panics
+///
+/// Dropping a changed guard writes back and panics if the value cannot be
+/// encoded or the write fails. Call [`commit`](Self::commit) to receive
+/// those errors instead.
 pub struct ValueMut<'a, T>
 where
     T: ValueEnDe,
@@ -404,6 +447,8 @@ where
 }
 
 impl<T: ValueEnDe> ValueMut<'_, T> {
+    /// Writes the buffered edit back, reporting any encoding or storage
+    /// error instead of panicking.
     pub fn commit(self) -> Result<()> {
         self.inner.commit()
     }

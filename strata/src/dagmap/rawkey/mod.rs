@@ -53,7 +53,19 @@ impl<V> Clone for DagMapRawKey<V> {
     }
 }
 
-impl<V> Serialize for DagMapRawKey<V> {
+// A nested keyed DAG node is a value in its own right. The codec reuses the
+// handle's v19 serialization and namespace-aware restoration.
+impl<V: ValueEnDe> crate::common::ende::PostcardValueSerde for DagMapRawKey<V> {}
+impl<V: ValueEnDe> ValueEnDe for DagMapRawKey<V> {
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
+    }
+}
+
+impl<V: ValueEnDe> Serialize for DagMapRawKey<V> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -65,7 +77,7 @@ impl<V> Serialize for DagMapRawKey<V> {
     }
 }
 
-impl<'de, V> Deserialize<'de> for DagMapRawKey<V> {
+impl<'de, V: ValueEnDe> Deserialize<'de> for DagMapRawKey<V> {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -226,6 +238,12 @@ where
     }
 
     /// Sets the local value for `key`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the value cannot be serialized, if the node is in read-only
+    /// mode, or if the engine rejects the write. Use
+    /// [`ValueEnDe::encode_value_into`] to observe a serialization failure.
     #[inline(always)]
     pub fn insert(&mut self, key: impl AsRef<[u8]>, value: &V) {
         self.inner.insert(key, value.encode_value())

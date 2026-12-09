@@ -241,7 +241,7 @@ impl<K, V> VerMap<K, V> {
     }
 }
 
-impl<K, V> Serialize for VerMap<K, V> {
+impl<K: KeyEnDeOrdered, V: ValueEnDe> Serialize for VerMap<K, V> {
     fn serialize<S: serde::Serializer>(
         &self,
         s: S,
@@ -250,7 +250,7 @@ impl<K, V> Serialize for VerMap<K, V> {
     }
 }
 
-impl<'de, K, V> Deserialize<'de> for VerMap<K, V> {
+impl<'de, K: KeyEnDeOrdered, V: ValueEnDe> Deserialize<'de> for VerMap<K, V> {
     fn deserialize<D: serde::Deserializer<'de>>(
         d: D,
     ) -> std::result::Result<Self, D::Error> {
@@ -260,8 +260,22 @@ impl<'de, K, V> Deserialize<'de> for VerMap<K, V> {
         })
     }
 }
-// Separate impl block without K/V trait bounds so that the
-// Deserialize visitor (which has no trait bounds on K/V) can call it.
+
+// A nested versioned handle is a value in its own right. The codec reuses the
+// handle's v19 serialization and namespace-aware restoration. The K/V bounds
+// keep excluded key and value types from being nested through a `VerMap`.
+impl<K: KeyEnDeOrdered, V: ValueEnDe> crate::common::ende::PostcardValueSerde
+    for VerMap<K, V>
+{
+}
+impl<K: KeyEnDeOrdered, V: ValueEnDe> ValueEnDe for VerMap<K, V> {
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
+    }
+}
 
 impl<K, V> Default for VerMap<K, V>
 where

@@ -6,7 +6,11 @@ use crate::{
     basic::persistent_btree::{
         BLOB, CLASS_MASK, EMPTY_ROOT, NodeId, NodeView, object_key,
     },
-    common::{InstanceId, PrefixFrame, parse_prefix_handle_checked},
+    common::{
+        InstanceId, PrefixFrame,
+        ende::{KeyEnDeOrdered, ValueEnDe},
+        parse_prefix_handle_checked,
+    },
 };
 use std::collections::{HashMap, HashSet};
 
@@ -19,7 +23,11 @@ pub struct GcStats {
 }
 
 impl<K, V> VerMap<K, V> {
-    pub(super) fn open_meta(id: InstanceId, deep: bool) -> Result<Self> {
+    pub(super) fn open_meta(id: InstanceId, deep: bool) -> Result<Self>
+    where
+        K: KeyEnDeOrdered,
+        V: ValueEnDe,
+    {
         let id = InstanceId::new(id.map_id, id.ns.unwrap_or_default());
         let bytes = load_versioned_meta::<Self>(id)?;
         match parse_prefix_handle_checked::<Self>(&bytes, Some(id))? {
@@ -29,7 +37,11 @@ impl<K, V> VerMap<K, V> {
     }
 
     /// Opens a saved handle and verifies every reachable page and blob.
-    pub fn from_meta_verified(id: impl Into<InstanceId>) -> Result<Self> {
+    pub fn from_meta_verified(id: impl Into<InstanceId>) -> Result<Self>
+    where
+        K: KeyEnDeOrdered,
+        V: ValueEnDe,
+    {
         Self::open_meta(id.into(), true)
     }
 
@@ -204,11 +216,14 @@ impl<K, V> VerMap<K, V> {
             }
             if let Some(&owners) = counts.get(&id) {
                 roots.push(commit.root);
-                if owners != commit.ref_count {
+                if writable && owners != commit.ref_count {
                     commit.ref_count = owners;
                     edits.write_commit(&commit);
                 }
-            } else {
+            } else if writable {
+                // A read-only verification publishes no deletion, so it
+                // neither stages these rows nor reports the commit as
+                // removed.
                 if commit.root != EMPTY_ROOT {
                     orphan_roots.push(commit.root);
                 }

@@ -267,10 +267,69 @@ pub(super) struct RegistryFile {
     entries: Vec<NsRecord>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NsLifecycleState {
     Pending,
     Established,
+}
+
+impl NsLifecycleState {
+    /// Persisted postcard variant tags. These are wire contracts; a new
+    /// layout needs new tags rather than reordered variants.
+    const WIRE_TAGS: &'static [&'static str] = &["Pending", "Established"];
+}
+
+impl Serialize for NsLifecycleState {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Pending => {
+                serializer.serialize_unit_variant("NsLifecycleState", 0, "Pending")
+            }
+            Self::Established => {
+                serializer.serialize_unit_variant("NsLifecycleState", 1, "Established")
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NsLifecycleState {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::{EnumAccess, VariantAccess, Visitor};
+        struct LifecycleVisitor;
+        impl<'de> Visitor<'de> for LifecycleVisitor {
+            type Value = NsLifecycleState;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a namespace lifecycle state")
+            }
+
+            fn visit_enum<A: EnumAccess<'de>>(
+                self,
+                data: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let (tag, variant): (u32, _) = data.variant()?;
+                match tag {
+                    0 => variant.unit_variant().map(|()| NsLifecycleState::Pending),
+                    1 => variant
+                        .unit_variant()
+                        .map(|()| NsLifecycleState::Established),
+                    other => Err(serde::de::Error::custom(format!(
+                        "unknown namespace lifecycle tag {other}"
+                    ))),
+                }
+            }
+        }
+        deserializer.deserialize_enum(
+            "NsLifecycleState",
+            NsLifecycleState::WIRE_TAGS,
+            LifecycleVisitor,
+        )
+    }
 }
 
 impl Default for RegistryFile {
@@ -738,7 +797,15 @@ fn ensure_root_adoptable(root: &Path) -> Result<bool> {
     match fs::read_dir(root) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Ok(mut entries) => {
-            if entries.next().is_some() {
+            let first = entries.next();
+            // Deliver an injected failure as the first iterator result so the
+            // production `transpose`/classification path below is exercised.
+            #[cfg(test)]
+            let first = match tests::take_readdir_error() {
+                Some(error) => Some(Err(error)),
+                None => first,
+            };
+            if first.transpose()?.is_some() {
                 Err(ns_err(format!(
                     "explicit namespace root {} already exists and is not \
                      empty; importing foreign data dirs is unsupported",
@@ -1830,12 +1897,19 @@ mod tests {
     type FreezeRendezvous = (SyncSender<()>, Receiver<()>);
 
     thread_local! {
+        static READDIR_ERROR: Cell<Option<i32>> = const { Cell::new(None) };
         static OCCUPY_PENDING_ROOT: RefCell<Option<PathBuf>> = const {RefCell::new(None)};
         static INTERRUPT_AFTER_PENDING: Cell<bool> = const { Cell::new(false) };
         static INTERRUPTED_ID: Cell<Option<NsId>> = const { Cell::new(None) };
         static REMOVE_ROOT_BEFORE_WIPE: Cell<bool> = const { Cell::new(false) };
         static REPLACE_ROOT_WITH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static BEFORE_FREEZE_HOOK: RefCell<Option<FreezeRendezvous>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn take_readdir_error() -> Option<io::Error> {
+        READDIR_ERROR
+            .with(Cell::take)
+            .map(io::Error::from_raw_os_error)
     }
 
     pub(super) fn pause_before_freeze() {
@@ -2529,5 +2603,62 @@ mod tests {
             String::from_utf8_lossy(&output.stderr),
         );
         fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn adoptable_root_reports_every_iteration_outcome() {
+        let parent =
+            env::temp_dir().join(format!("vsdb-adopt-{}", rand::random::<u128>()));
+        fs::create_dir_all(&parent).unwrap();
+        let root = parent.join("root");
+
+        assert!(!ensure_root_adoptable(&root).unwrap());
+        fs::create_dir(&root).unwrap();
+        assert!(ensure_root_adoptable(&root).unwrap());
+        fs::write(root.join("occupied"), b"x").unwrap();
+        assert!(matches!(
+            ensure_root_adoptable(&root),
+            Err(VsdbError::Namespace { .. })
+        ));
+
+        // A first-entry I/O failure keeps its classification and OS source.
+        READDIR_ERROR.with(|slot| slot.set(Some(5)));
+        let error = ensure_root_adoptable(&root).unwrap_err();
+        match error {
+            VsdbError::Io(io) => assert_eq!(io.raw_os_error(), Some(5)),
+            other => panic!("expected Io, got {other:?}"),
+        }
+        assert!(READDIR_ERROR.with(Cell::take).is_none());
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn registry_wire_tags_and_records_are_frozen() {
+        for (state, tag) in [
+            (NsLifecycleState::Pending, 0u8),
+            (NsLifecycleState::Established, 1),
+        ] {
+            assert_eq!(postcard::to_allocvec(&state).unwrap(), [tag]);
+            assert_eq!(
+                postcard::from_bytes::<NsLifecycleState>(&[tag]).unwrap(),
+                state
+            );
+        }
+        assert!(postcard::from_bytes::<NsLifecycleState>(&[2]).is_err());
+
+        // next_id=3, one Pending record: id=2, path="data", shards=4,
+        // no memory budget, created_at=0.
+        let frozen = [3u8, 1, 2, 1, 4, b'd', b'a', b't', b'a', 4, 0, 0, 0];
+        let registry: RegistryFile = postcard::from_bytes(&frozen).unwrap();
+        assert_eq!(registry.next_id, 3);
+        assert_eq!(registry.entries.len(), 1);
+        let record = &registry.entries[0];
+        assert_eq!(record.id, 2);
+        assert_eq!(record.path.as_deref(), Some("data"));
+        assert_eq!(record.shards, 4);
+        assert_eq!(record.mem_budget_mb, None);
+        assert_eq!(record.created_at, 0);
+        assert_eq!(record.state, NsLifecycleState::Pending);
+        assert_eq!(postcard::to_allocvec(&registry).unwrap(), frozen);
     }
 }

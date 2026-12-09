@@ -24,6 +24,10 @@ const MAX_TOTAL_NIBBLES: usize = 2 * MAX_MPT_KEY_LEN;
 /// key's position.  For membership proofs `value` is `Some(v)`.
 /// For non-membership proofs `value` is `None`.
 ///
+/// An absence proof can still disclose another stored key's value through
+/// [`nodes`](Self::nodes): a conflicting leaf or a visited branch may embed
+/// it. Treat proof nodes as untrusted data that may reveal stored values.
+///
 /// Use the accessors to inspect a proof and [`to_bytes`](Self::to_bytes) /
 /// [`from_bytes`](Self::from_bytes) to transport it between processes.
 /// Serde uses the same versioned representation. Decoding does not verify
@@ -48,11 +52,17 @@ impl MptProof {
 
     /// Returns `Some(value)` for membership proofs, `None` for
     /// non-membership proofs.
+    ///
+    /// `None` does not imply the proof bytes contain no stored value: an
+    /// absence proof's [`nodes`](Self::nodes) may embed another key's value.
     pub fn value(&self) -> Option<&[u8]> {
         self.value.as_deref()
     }
 
     /// Returns the encoded proof nodes from root to the key's position.
+    ///
+    /// Nodes may contain a conflicting leaf's or a visited branch's stored
+    /// value, including for an absence proof.
     pub fn nodes(&self) -> &[Vec<u8>] {
         &self.nodes
     }

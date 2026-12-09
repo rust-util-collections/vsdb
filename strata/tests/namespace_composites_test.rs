@@ -80,6 +80,25 @@ fn composites_in_namespaces() {
     assert_eq!(o_copy.namespace().id(), DEFAULT_NS_ID);
     assert_eq!(o_copy.get_value(), 42);
 
+    // ---- copying an outer map preserves nested handle identity ----
+    let mut child: Mapx<u32, u32> = Mapx::new_in(&ns);
+    child.insert(&1, &10);
+    let mut outer: Mapx<u64, Mapx<u32, u32>> = Mapx::new_in(&ns);
+    outer.insert(&7, &child);
+    let mut outer_copy = outer.clone_in(&Namespace::default_ns()).unwrap();
+    assert_ne!(outer_copy.instance_id(), outer.instance_id());
+    // The nested handle bytes are copied verbatim: the child is shared.
+    assert_eq!(
+        outer_copy.get(&7).unwrap().instance_id(),
+        child.instance_id()
+    );
+    // Outer edits are independent.
+    outer_copy.insert(&8, &child);
+    assert!(outer.get(&8).is_none());
+    let mut copied_child = outer_copy.get(&7).unwrap();
+    copied_child.insert(&2, &20);
+    assert_eq!(child.get(&2), Some(20));
+
     // ---- runtime-metric VecDex placed via new_in ----
     let mut vd: VecDexDyn<String> = VecDexDyn::new_with_metric_in(
         &ns,

@@ -93,6 +93,23 @@ impl<K, V, T: TrieCalc> Serialize for VerMapWithProof<K, V, T> {
         )
     }
 }
+// A nested proof-bearing handle is a value in its own right. The codec
+// reuses the handle's v19 serialization and namespace-aware restoration.
+impl<K: KeyEnDeOrdered, V: ValueEnDe, T: TrieCalc>
+    crate::common::ende::PostcardValueSerde for VerMapWithProof<K, V, T>
+{
+}
+impl<K: KeyEnDeOrdered, V: ValueEnDe, T: TrieCalc> ValueEnDe
+    for VerMapWithProof<K, V, T>
+{
+    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        crate::common::ende::encode_postcard_value_into(self, dst)
+    }
+    fn decode_value(bytes: &[u8]) -> Result<Self> {
+        crate::common::ende::decode_postcard_exact(bytes)
+    }
+}
+
 impl<'de, K: KeyEnDeOrdered, V: ValueEnDe, T: TrieCalc> Deserialize<'de>
     for VerMapWithProof<K, V, T>
 {

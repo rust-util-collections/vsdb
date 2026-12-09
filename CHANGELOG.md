@@ -6,6 +6,89 @@ Compiler requirements below are historical release notes. Current development
 uses the host's installed Rust toolchain, without a declared compatible version
 range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain).
 
+## [v20.0.0]
+
+This is a major release. v20 hard-rejects saved metadata and serialized
+handles that use a removed codec; it does not reinterpret v19 rows. Export
+with v19 and import into a fresh v20 root. See
+[Upgrade from v19 to v20](docs/upgrade.md#upgrade-from-v19-to-v20).
+
+### Removed
+
+- The blanket `KeyEnDe` and `ValueEnDe` implementations for every serde type
+  are removed. A serde derive alone no longer makes a type usable as a key or
+  value. This closes the critical audit finding where `SocketAddrV6` keys and
+  values lost `flowinfo`/`scope_id`, equal `PathBuf` spellings split rows,
+  exhausted `RangeInclusive` values aliased fresh ranges, `serde_json::Value`
+  aliased `false` and zero, and VecDex batch insertion could collapse distinct
+  keys with identical encodings. Verified across the workspace release gates,
+  both cross-version reader/writer directions against sealed `v19.0.9`
+  (compatible bidirectional updates, incompatible schema/metadata rejections
+  with intact store inventories, and `reverse-reader` metadata checks), and the
+  populated-v19-to-fresh-v20 migration rehearsals (including path-collision
+  preflight, `DagMap` override/mask replay, `VerMap` committed/pending state
+  with divergent-ancestry rejection and remapped IDs, and `VecDex`
+  metric/distance verification); the reproducible harness is
+  `strata/tests/fixtures/v19-driver.rs` and
+  `strata/tests/fixtures/codec-compatibility.md`.
+
+### Added
+
+- Explicit codecs for supported standard types: integers (`usize`/`isize`
+  included), `bool`, `char`, `String`, `Box<str>`, byte buffers, fixed arrays
+  through the serde length bound, `Option`, `Vec`, `f32`/`f64` values,
+  `RefCell<T>` values, `SocketAddrV4` and stored collection handles. Their
+  postcard framing is unchanged from v19. Bare `SocketAddrV4` has no scoped
+  fields, so its collections and rows keep working.
+- `vsdb::impl_canonical_key!` and `vsdb::impl_lossless_value!` application
+  opt-ins. They require canonical, injective key bytes or an exact value
+  round trip, with strict end-of-file decoding.
+- `vsdb::SocketAddrKey` and `vsdb::SocketAddrValue`, which encode every IPv4
+  and IPv6 field, and `vsdb::CanonicalPath` for path keys with equal
+  spellings canonicalized to one encoding. Non-UTF-8 path keys are rejected.
+  All three newtypes compose in `Vec`, `Option`, `Box`, fixed arrays and
+  opt-in application structs.
+- Bare `RangeInclusive` and `serde_json::Value` are excluded from both roles,
+  including through `Vec`, `Option` and array containers.
+
+### Fixed
+
+- `VecDex::insert_batch` reports a codec error when distinct keys encode to
+  identical bytes, during preflight and before any chunk commits, instead of
+  silently dropping one of them. Last-occurrence deduplication for equal
+  valid keys is unchanged.
+- Typed handle serialization and restoration (`Mapx`, `MapxOrd`, `Orphan`,
+  `DagMap`, `VerMap` and their raw-key forms) now require the collection's
+  key/value codecs, so a v19 saved metadata file or serialized handle for a
+  removed codec cannot be opened under the same Rust type name.
+- `CanonicalPath` normalizes Windows drive letters to `Prefix`'s uppercase
+  form and keeps verbatim `.` components and `\` separators, so equal paths
+  encode identically and distinct verbatim paths stay distinct.
+
+
+- `Makefile` `test` and `bench` recipes now raise only the soft file-descriptor limit, capped at the hard limit (an unlimited hard limit is accepted), preserve an already higher soft limit, and fail when the raise cannot be applied. The recipes share one setup definition. A non-numeric, empty, or unlimited `FD_LIMIT` override or an empty `ulimit` result now aborts instead of silently keeping the inherited limit.
+- MPT and SMT proof transport now rejects more than 2,049 nodes or 256 siblings, through both `from_bytes` and direct serde decoding. A sequence whose size hint reports an oversized count is rejected before its vector is allocated; without a usable size hint, the decoder materializes up to the limit and rejects the sequence when it detects an additional element. Valid version-1 proofs and root hashes are unchanged; proof query keys may still exceed 1,024 bytes. Absence proofs can disclose another stored value, now documented in the proofs guide.
+- `DagMapRaw::is_dead` reads metadata, child edges, local values and the owner registry edge from one committed snapshot instead of combining separate reads. A `Clearing` node is not reported as dead while the authenticated owner registry edge still links it, whichever state the owner is in.
+- `VecDex` creation now rejects dimensions whose encoded vector row exceeds `MAX_WRITE_ENTRY_SIZE` with checked arithmetic, while restoration still accepts historical empty indexes with their original `InstanceId`. `try_get` distinguishes an absent key (`Ok(None)`) from a live mapping whose vector row is missing or invalid (`VsdbError::Corrupt`); `get` documents its panic. Cross-namespace copies of namespace-scoped custom metrics are documented as unrestorable and now covered by tests.
+- Read-only `VerMap::verify_and_gc` reports `removed_commits == 0` because it publishes no deletions; writable recovery still reports and publishes real removals.
+- `ensure_root_adoptable` preserves directory-iteration failures as `VsdbError::Io` with the OS source. The unset-`HOME` and unset-`VSDB_BASE_DIR` fallback now exclusively creates a unique owner-only directory under the temporary directory instead of reusing a PID-named path, declining to follow an existing file, directory or symlink.
+- Infallible map, DAG, orphan and codec entry points (`encode_key`, `with_encoded_key`, `encode_value`, live and snapshot reads) document their serialization panics, and `ValueGuard` documents that its drop panics on write-back failure while `commit` returns the error. Added focused tests with deliberately failing serde serializers that exercise the blanket codecs.
+- Persisted `DagMap` `State`, `NsLifecycleState` and `MetricKind` now use explicit wire tags that fix their existing postcard tag assignments in place and reject unknown tags. `MetricKind` also accepts the variant names it serializes, so self-describing formats such as JSON round-trip their variant names, and decodes numeric tags through the identifier access that non-self-describing formats supply.
+- Fixed the redundant explicit intra-doc link that failed the private-items rustdoc build; the private-items documentation gate now passes with warnings denied.
+- `vsdb_core` and `vsdb` crate archives now include the MIT `LICENSE`; CI uses the installed toolchain without `rustup component add`.
+- Test subprocess helpers carry paths as native `OsString`/`PathBuf` values and share a bounded acknowledgment helper. The child publishes the acknowledgment by renaming a staging file into place, and the parent polls the published file until acknowledgment, child exit, or a deadline. The helper rejects a non-UTF-8 payload, fails a durability test unless the reaped writer was terminated by the helper's kill, and attempts to kill and reap the child on every failure path. The helper's self-test runs once rather than in each including binary. The allocator and fallback fixtures no longer round-trip display-formatted paths or parse stdout for them.
+
+### Changed
+
+- Both crates and the root `vsdb_core` dependency are versioned `20.0.0`.
+- `docs/upgrade.md`, `strata/docs/maps.md`, `strata/docs/vecdex.md` and the
+  compatibility policy document the compatibility boundary, the v19 export
+  and fresh-store import procedure, conflict handling before writes,
+  unrecoverable data and rollback.
+- `Mapx` fixed-array keys are documented with the serde length bound (0–32); `MapxOrd` documents its explicit order-preserving `[u8; N]` codec for any length.
+- `Clone`, `clone_in` and `Orphan::clone_in` now explain that copying an outer row copies encoded nested collection handles, so nested children remain aliases unless copied explicitly.
+- Restoration guides and the compatibility policy require distinct, stable module-qualified names for persisted schemas and document the sibling-block `type_name` collision.
+
 ## [v19.0.9]
 
 Existing v19 stores open in place.
@@ -14,7 +97,7 @@ Existing v19 stores open in place.
 
 - `VecDex::insert_batch` now deduplicates input keys by index without retaining encoded key copies across chunks, bounding preprocessing memory with respect to encoded key size while preserving last-occurrence semantics and preflight error ordering.
 - `SlotDex` now scans level-0 count rows starting at `[0x01]` on reopen, `clone_in`, tier growth, and tier shrink so a count key truncated to its one-byte tag is rejected with `VsdbError::Corrupt`.
-- `Makefile` `test` and `bench` recipes now raise the soft file-descriptor limit for parallel MMDB runs on macOS and accept GNU Make 3.81 dry-run indentation in `check-make-isolation`.
+- `Makefile` `test` and `bench` recipes attempt to raise the file-descriptor limit for parallel MMDB runs on macOS and accept GNU Make 3.81 dry-run indentation in `check-make-isolation`.
 
 ## [v19.0.8]
 

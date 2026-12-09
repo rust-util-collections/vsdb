@@ -60,6 +60,23 @@ trailing bytes. Version 1 uses these fields in wire order.
 | MPT | `VSMPTP01` | Key, optional value, nodes |
 | SMT | `VSSMTP01` | Key hash, optional leaf, siblings |
 
+Decoding is bounded: an MPT proof may carry at most 2,049 nodes (two per byte
+of the 1,024-byte insertion limit, plus the root) and an SMT proof at most 256
+siblings. The bound applies to direct serde deserialization and `from_bytes`
+alike. A sequence whose size hint reports an oversized count is rejected
+before the vector is allocated. Without a usable size hint, including a
+declared count larger than the remaining input, the decoder materializes up
+to the limit and rejects the sequence when it detects an additional element.
+Proof query keys are not limited to 1,024 bytes, because a valid absence
+proof can query a longer key.
+
+An absence proof can still disclose stored values. An SMT conflicting-leaf
+proof carries the other leaf's value, and an MPT proof can carry a
+conflicting leaf's value or a visited branch's own value. `value()` returns
+`None` for the queried key in those cases, but the recipient can decode the
+disclosed value from the proof. Send proofs only to recipients permitted to
+see those values. The version-1 bytes and root hashes are unchanged.
+
 ## Versioned proofs
 
 | State to prove | Method |

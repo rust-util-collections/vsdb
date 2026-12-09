@@ -18,10 +18,21 @@
 
 ## Key and value encoding
 
-- Check that postcard key bytes are canonical. The blanket key bound requires
-  `Eq + Hash`, which excludes floats and unordered maps and sets. Ordered
-  keys use `KeyEnDeOrdered` with explicit integer widths. The ordered
-  integer encodings exclude `usize` and `isize`.
+- Check that postcard key bytes are canonical. Codecs are explicit: a serde
+  derive alone confers neither `KeyEnDe` nor `ValueEnDe`. Application types
+  opt in with `impl_canonical_key!` (canonical, injective, exact decode) or
+  `impl_lossless_value!` (exact round trip). The key trait requires `Eq`;
+  floats and unordered maps and sets are not supported keys. Ordered keys
+  use `KeyEnDeOrdered` with explicit integer widths. The ordered integer
+  encodings exclude `usize` and `isize`.
+- Excluded codecs must not creep back in through containers. `Vec<T>`,
+  `Option<T>`, `Box<T>` and fixed arrays require the element codec and its
+  postcard marker, so `Vec<serde_json::Value>` and arrays of excluded forms
+  stay invalid. Scoped socket keys/values need
+  `SocketAddrKey`/`SocketAddrValue`, path keys need `CanonicalPath` (the
+  newtypes compose in those containers and in opt-in application structs),
+  bare `SocketAddrV4` stays supported, and inclusive ranges and JSON values
+  are excluded.
 - Check borrowed lookups against their owning `KeyLookup<Q>` or
   `OrderedKeyLookup<Q>` implementation. Postcard arrays omit the length
   prefix encoded for byte vectors. A wrong-length slice must miss an exact
@@ -29,6 +40,9 @@
 - Exercise `postcard_key` when the fixed stack buffer fills.
   `postcard::to_slice` can return `CollectStrError` from `collect_str`
   as well as `SerializeBufferFull`. Both take the heap fallback.
+- VecDex batch preflight rejects unequal keys whose encoded bytes are equal
+  instead of collapsing them. Keep equal keys encoding identically, and
+  check the error occurs before the first chunk commits.
 - Typed equality compares decoded values, including values with more than
   one byte representation. For hand-coded nodes, check field order in both
   directions and exercise round trips. Use frozen fixtures for changes to

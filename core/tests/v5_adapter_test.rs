@@ -5,6 +5,8 @@ use vsdb_core::{
 };
 
 mod common;
+#[path = "common/durability_child.rs"]
+mod durability_child;
 
 #[test]
 fn pins_and_bounded_visit_preserve_snapshot_and_slots() {
@@ -140,7 +142,6 @@ fn namespace_reports_one_pool_and_each_members_own_memtables() {
 
 #[test]
 fn fence_and_geometry_child() {
-    use std::io::Write;
     let Ok(mode) = std::env::var("VSDB_V5_ADAPTER_CHILD") else {
         return;
     };
@@ -187,8 +188,7 @@ fn fence_and_geometry_child() {
     }
     map.insert(b"residual", b"after rotation");
     map.try_sync_wal().unwrap();
-    println!("FENCED {id}");
-    std::io::stdout().flush().unwrap();
+    durability_child::acknowledge(id.to_string());
     loop {
         std::thread::park();
     }
@@ -199,9 +199,8 @@ fn acknowledged_native_fence_survives_kill_and_wrong_last_shard_leaves_source_in
     use std::{
         collections::BTreeMap,
         fs,
-        io::{BufRead, BufReader},
         path::{Path, PathBuf},
-        process::{Command, Stdio},
+        process::Command,
     };
     fn command(root: &Path, mode: &str) -> Command {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -246,17 +245,16 @@ fn acknowledged_native_fence_survives_kill_and_wrong_last_shard_leaves_source_in
     }
     let root =
         std::env::temp_dir().join(format!("vsdb-v5-fence-{}", rand::random::<u128>()));
-    let mut child = command(&root, "write")
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let id = BufReader::new(child.stdout.take().unwrap())
-        .lines()
-        .map(|row| row.unwrap())
-        .find_map(|row| row.strip_prefix("FENCED ").map(str::to_owned))
-        .expect("native WAL fence acknowledgment");
-    child.kill().unwrap();
-    child.wait().unwrap();
+    let (child, id) = durability_child::await_ack(
+        command(&root, "write"),
+        std::time::Duration::from_secs(60),
+    );
+    let status = durability_child::kill_and_reap(child)
+        .expect("the acknowledged writer must be forcibly terminated before recovery");
+    assert!(
+        !status.success(),
+        "recovery requires a confirmed forced termination, not an orderly exit"
+    );
     let out = command(&root, "read")
         .env("VSDB_V5_ADAPTER_ID", id)
         .output()

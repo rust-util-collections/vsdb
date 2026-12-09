@@ -29,7 +29,7 @@ fn main() -> vsdb::Result<()> {
 | --- | --- |
 | Create an index | `new(config)` uses the ambient namespace. `new_in(ns, config)` selects a namespace. Use `new_with_metric` or `new_with_metric_in` to supply a metric value. |
 | Modify vectors | `insert` adds or replaces a key, `insert_batch` groups writes, and `remove` returns whether it removed a key. `clear` empties the index. |
-| Look up or count | `get` returns an optional vector. Use `contains_key`, `keys`, `iter`, `len` and `is_empty` for membership, scans and counts. |
+| Look up or count | `get` returns an optional vector and panics on a corrupt mapping; `try_get` returns `Ok(None)` only for an absent key and `VsdbError::Corrupt` when a live mapping lacks a valid vector. Use `contains_key`, `keys`, `iter`, `len` and `is_empty` for membership, scans and counts. |
 | Search | `search(query, k)` uses the stored beam width. `search_ef(query, k, ef)` overrides it for one call. Both have typed and raw-key filter variants. |
 | Capture a read sequence | `reader()` shares the graph. Call `read_view()` on the index or a reader to reuse one snapshot across queries. |
 | Retain or copy the graph | `save_meta` saves the handle and returns its `InstanceId`. `from_meta` reopens it in the owning namespace. `clone_in` deep-copies it into a selected namespace. |
@@ -38,11 +38,14 @@ fn main() -> vsdb::Result<()> {
 ### Batch writes and recovery
 
 Vectors and queries must have the configured dimension and contain only
-finite components. `insert_batch` validates all input vectors and key
-encodings first, keeps the last occurrence of each key without retaining
-encoded keys across chunks, and publishes up to 64 surviving keys per
-shard batch. If a later chunk fails, earlier successful chunks remain
-committed. For power-loss durability after successful writes, call
+finite components. `K` uses the explicit `KeyEnDe` codec; application key
+types opt in with `vsdb::impl_canonical_key!(K)`.
+`insert_batch` validates all input vectors and key encodings first, keeps
+the last occurrence of each equal key without retaining encoded keys across
+chunks, and publishes up to 64 surviving keys per shard batch. Distinct keys
+whose encodings are identical are rejected during preflight, before the first
+chunk commits, instead of collapsing to one row. If a later chunk fails,
+earlier successful chunks remain committed. For power-loss durability after successful writes, call
 `index.namespace().try_sync_wal()`. [WAL fences and error outcomes](../../docs/storage.md#batch-visibility-and-durability)
 
 If a stored adjacency row contains a truncated ID or an ID beyond the
@@ -56,7 +59,7 @@ and preserves the previously readable vectors.
 
 | Field | Default | Meaning and limits |
 | --- | ---: | --- |
-| `dim` | 0 | Set to the vector length before creating the index. Valid dimensions are 1 through `u32::MAX`. |
+| `dim` | 0 | Set to the vector length before creating the index. Creation accepts 1 through the largest dimension whose encoded row fits one storage entry: `dim × size_of::<S>() + prefix + 9` bytes must not exceed `vsdb_core::MAX_WRITE_ENTRY_SIZE`. For `f32` that is 16,777,193 and for `f64` 8,388,596. |
 | `m` | 16 | Maximum neighbors per node on upper layers. Must be at least 2. |
 | `m_max0` | 32 | Maximum neighbors at the base layer. Must be at least `m`. |
 | `ef_construction` | 200 | Beam width when adding a node. Must be positive. |
@@ -104,6 +107,18 @@ owning namespace. `clone_in` preserves the source metric parameters even when
 the destination namespace differs; a subsequent clone of that copy continues
 to carry them.
 
+A cross-namespace copy is restorable only when its metric parameters can be
+decoded in the destination namespace. `clone_in` succeeds without decoding
+them, so a namespace-scoped custom metric (one whose deserializer rejects
+other namespaces) copies and serves reads but fails to reopen with
+`VsdbError::Encoding`. Use a metric whose parameter encoding is portable when
+the copy must be saved and reopened elsewhere.
+
+Creation-time row-size validation applies only to new indexes. A historical
+schema with an oversized dimension still restores as an empty index with its
+original `InstanceId`; inserting vectors into it remains impossible because a
+row cannot fit, and no data at that size can have been written.
+
 ### Runtime metric selection
 
 ```rust
@@ -122,6 +137,17 @@ assert_eq!(index.metric(), MetricKind::Cosine);
 once on the stored metric and uses one reusable vector buffer across visited
 nodes. Custom parameterized metrics implement `distance(&self, a, b)` and
 provide a deterministic serde encoding for their parameters.
+
+### Migration settings
+
+A migration export records the index's dimension, distance metric and metric
+parameters, and the HNSW configuration including the live `ef_search`, even
+when the index is empty. `VecDex::config()` returns the construction settings
+with the current search beam (including updates made through
+`set_ef_search`), and `VecDex::metric()` returns the metric value. Construct
+the destination with the exported settings instead of defaults, then insert
+the exported vectors; an empty destination still needs the exported dimension
+and settings to keep its identity.
 
 ## Filtered search
 
@@ -188,7 +214,10 @@ type and metric parameters from the stored schema.
 Each mutation or bulk-insert chunk stages related rows in one atomic batch.
 Node IDs increase across clear, compaction and key replacement. A point
 lookup reads the key mapping and immutable vector from one committed
-snapshot. Traversals capture the graph at one engine sequence number.
+snapshot. An absent mapping returns `None`; a live mapping whose vector row
+is missing or has the wrong width is reported as `VsdbError::Corrupt` by
+`try_get` (and panics in `get`). Traversals capture the graph at one engine
+sequence number.
 Construction caches at most 32 MiB of decoded vectors per transaction.
 Compaction still stages the full replacement graph in memory.
 

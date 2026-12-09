@@ -85,6 +85,7 @@ fn custom_types() {
         b: String,
         c: bool,
     }
+    vsdb::impl_lossless_value!(Foo);
     assert_eq!(Orphan::new(Foo::default()), Foo::default());
     assert_eq!(Orphan::new(Foo::default()), Orphan::new(Foo::default()));
 
