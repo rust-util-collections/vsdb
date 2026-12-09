@@ -44,6 +44,27 @@ fn same_named_value_cannot_restore_or_rewrite_another_schema() {
 }
 
 #[test]
+fn sibling_block_types_sharing_a_reported_name_share_a_type_tag() {
+    common::setup();
+    // Block-local items in sibling blocks of one function report the same
+    // `type_name`. The tag is a name hash, so it cannot tell these distinct
+    // schemas apart: restored bytes are reinterpreted with the second type.
+    let id = {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Row(i8);
+        let mut map = Mapx::<u32, Row>::new();
+        map.insert(&7, &Row(-1));
+        map.save_meta().unwrap()
+    };
+    {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Row(u8);
+        let restored = Mapx::<u32, Row>::from_meta(id).unwrap();
+        assert_eq!(restored.get(&7), Some(Row(255)));
+    }
+}
+
+#[test]
 fn same_named_keys_and_nested_values_keep_their_identity() {
     common::setup();
     let mut original = Mapx::<accounting::Key, Vec<Option<accounting::Record>>>::new();

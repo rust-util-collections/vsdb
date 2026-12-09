@@ -11,9 +11,10 @@ use crate::{
         error::{Result, VsdbError},
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fmt,
     ops::{Deref, DerefMut},
     result::Result as StdResult,
 };
@@ -38,13 +39,88 @@ struct Parent {
     edge: u64,
 }
 
-#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum State {
     Root,
     Child(Parent),
     Clearing { owner: Option<Parent>, genesis: u64 },
     Destroying(Option<Parent>),
     Destroyed,
+}
+
+impl State {
+    /// Persisted postcard variant tags. These are wire contracts; a new
+    /// layout needs new tags rather than reordered variants.
+    const WIRE_TAGS: &'static [&'static str] =
+        &["Root", "Child", "Clearing", "Destroying", "Destroyed"];
+}
+
+impl Serialize for State {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> StdResult<S::Ok, S::Error> {
+        use serde::ser::SerializeStructVariant;
+        match *self {
+            Self::Root => serializer.serialize_unit_variant("State", 0, "Root"),
+            Self::Child(parent) => {
+                serializer.serialize_newtype_variant("State", 1, "Child", &parent)
+            }
+            Self::Clearing { owner, genesis } => {
+                let mut variant =
+                    serializer.serialize_struct_variant("State", 2, "Clearing", 2)?;
+                variant.serialize_field("owner", &owner)?;
+                variant.serialize_field("genesis", &genesis)?;
+                variant.end()
+            }
+            Self::Destroying(owner) => {
+                serializer.serialize_newtype_variant("State", 3, "Destroying", &owner)
+            }
+            Self::Destroyed => {
+                serializer.serialize_unit_variant("State", 4, "Destroyed")
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for State {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> StdResult<Self, D::Error> {
+        use serde::de::{EnumAccess, VariantAccess, Visitor};
+        struct StateVisitor;
+        impl<'de> Visitor<'de> for StateVisitor {
+            type Value = State;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a DAG node state")
+            }
+
+            fn visit_enum<A: EnumAccess<'de>>(
+                self,
+                data: A,
+            ) -> StdResult<State, A::Error> {
+                let (tag, variant): (u32, _) = data.variant()?;
+                match tag {
+                    0 => variant.unit_variant().map(|()| State::Root),
+                    1 => variant.newtype_variant::<Parent>().map(State::Child),
+                    2 => {
+                        let (owner, genesis) =
+                            variant.newtype_variant::<(Option<Parent>, u64)>()?;
+                        Ok(State::Clearing { owner, genesis })
+                    }
+                    3 => variant
+                        .newtype_variant::<Option<Parent>>()
+                        .map(State::Destroying),
+                    4 => variant.unit_variant().map(|()| State::Destroyed),
+                    other => {
+                        Err(de::Error::custom(format!("unknown DAG state tag {other}")))
+                    }
+                }
+            }
+        }
+        deserializer.deserialize_enum("State", Self::WIRE_TAGS, StateVisitor)
+    }
 }
 
 impl State {
@@ -120,6 +196,15 @@ fn try_value(bytes: &[u8]) -> Result<Option<&[u8]>> {
         [1, value @ ..] => Ok(Some(value)),
         _ => Err(corrupt("invalid DAG data row")),
     }
+}
+
+/// Decodes one child-edge row: a tagged big-endian edge key and a
+/// little-endian child map ID. A malformed row panics, matching the
+/// documented behavior of the infallible read methods.
+fn decode_edge(key: &[u8], value: &[u8]) -> (u64, u64) {
+    let edge = u64::from_be_bytes(key[1..].try_into().expect("invalid DAG edge key"));
+    let map = u64::from_le_bytes(value.try_into().expect("invalid DAG child id"));
+    (edge, map)
 }
 
 /// Decodes a node header, rejecting headers of other collections and DAGs.
@@ -243,12 +328,9 @@ impl DagMapRaw {
         self.instance_id().map_id
     }
     fn links(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.store.range(EDGE..DATA).map(|(k, v)| {
-            let edge =
-                u64::from_be_bytes(k[1..].try_into().expect("invalid DAG edge key"));
-            let map = u64::from_le_bytes(v.try_into().expect("invalid DAG child id"));
-            (edge, map)
-        })
+        self.store
+            .range(EDGE..DATA)
+            .map(|(k, v)| decode_edge(&k, &v))
     }
     fn try_links(&self) -> Result<Vec<(u64, u64)>> {
         let mut cursor = self.store.try_range(EDGE..DATA)?;
@@ -383,13 +465,83 @@ impl DagMapRaw {
         self.instance_id() == other.instance_id() && self.dag_id == other.dag_id
     }
     /// Whether the node has no parent, children, or live local entries.
+    ///
+    /// Metadata, child edges, local values and the owner registry edge are
+    /// read from one committed snapshot, so concurrent writes cannot combine
+    /// states that never existed together. A `Clearing` node is not dead
+    /// while the authenticated owner registry edge still links it, whichever
+    /// state the owner itself is in.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the metadata or a row cannot be read or decoded, matching
+    /// the other read methods on this node.
     pub fn is_dead(&self) -> bool {
-        !matches!(self.meta().expect("DAG metadata").state, State::Child(_))
-            && self.no_children()
-            && self
-                .store
-                .range(DATA..END)
-                .all(|(_, v)| value(&v).is_none())
+        let view = self.store.read_view();
+        let meta = view
+            .try_get_with(META, |raw| decode_meta(self.dag_id, raw))
+            .expect("DAG metadata")
+            .flatten()
+            .expect("missing or foreign DAG node metadata");
+        // A destroy in progress keeps the parent's registry edge until the
+        // target transitions to `Destroyed`, so the node is still linked to
+        // a live parent and is not dead yet.
+        if matches!(meta.state, State::Child(_) | State::Destroying(Some(_))) {
+            return false;
+        }
+        // A `Clearing` node destroyed through an owner also keeps that
+        // owner's registry edge until the unlink is published. Read the
+        // authenticated edge from the same snapshot; while it still points
+        // at this node, the destroy has not finished and the node is not
+        // dead, even when the owner has already begun destroying. Recovery
+        // still follows that edge to finish the subtree.
+        if let State::Clearing {
+            owner: Some(owner), ..
+        } = meta.state
+        {
+            let owner_meta = view
+                .try_get_with_in(owner.map, META, |raw| decode_meta(self.dag_id, raw))
+                .expect("DAG parent metadata read failed")
+                .flatten();
+            let target = if owner_meta.is_some() {
+                view.try_get_with_in(owner.map, edge_key(owner.edge), |raw| {
+                    raw.try_into()
+                        .map(u64::from_le_bytes)
+                        .map_err(|_| corrupt("invalid DAG child id"))
+                })
+                .expect("DAG parent edge read failed")
+            } else {
+                None
+            };
+            if target == Some(self.id()) {
+                return false;
+            }
+        }
+        // Walk the snapshot cursor with borrowed rows: `range().next()`
+        // copies each key and value, while this only decodes what is needed.
+        let mut edges = view.try_range(EDGE..DATA).expect("DAG edge scan");
+        let no_children = match edges.try_step_next().expect("DAG edge scan") {
+            Some((key, value)) => {
+                // Decode the first edge so a malformed row panics like the
+                // other infallible reads instead of counting as a child.
+                let _ = decode_edge(key, value);
+                false
+            }
+            None => true,
+        };
+        drop(edges);
+        #[cfg(test)]
+        test::after_children_check();
+        if !no_children {
+            return false;
+        }
+        let mut rows = view.try_range(DATA..END).expect("DAG data scan");
+        while let Some((_, raw)) = rows.try_step_next().expect("DAG data scan") {
+            if value(raw).is_some() {
+                return false;
+            }
+        }
+        true
     }
     /// Whether the child registry is empty.
     pub fn no_children(&self) -> bool {

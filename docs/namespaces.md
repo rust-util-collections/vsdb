@@ -5,6 +5,11 @@ separate memory budget. Each namespace belongs to one universe and owns
 its root directory, MMDB shards, WALs and workers. The universe allocates
 map prefixes across all namespaces. [Storage architecture](architecture.md)
 
+The base directory is `VSDB_BASE_DIR`, then `$HOME/.vsdb`, then a uniquely
+named owner-only directory that VSDB creates exclusively under the system
+temporary directory. The temporary fallback is selected once per process,
+is not reused by a restarted process, and is left on disk after exit.
+
 ## Create, capture and restore
 
 The default namespace has ID zero and 16 shards. `Namespace::create()`
@@ -42,6 +47,14 @@ Typed handles use `VSTYPE04` and check the fully qualified Rust type name,
 including generic arguments. A type alias preserves the original type's
 identity. A changed type name can change the tag even if the value encodes
 to the same bytes. Applications version their own value schemas.
+
+Give each persisted application schema a distinct, stable module-qualified
+name. `type_name` is not unique: two distinct types declared in sibling
+blocks of one function report the same path and receive the same tag, so a
+saved handle can restore as the other type and reinterpret compatible bytes.
+The format cannot detect that collision, and the existing tags must not be
+changed without the
+[compatibility plan](ai/compatibility-policy.md#typed-handle-tags-and-wire-decoders).
 [Type frames](../strata/src/common/frame.rs)
 
 DagMap children inherit the parent's namespace and shard. `VerMapWithProof`
@@ -87,8 +100,11 @@ assert!(orders.is_colocated_with(&payments));
 ```
 
 A derived root moves with the base. An explicit root must be absent or
-empty at creation. Its resolved path must be disjoint from the base and
-every other registered root. The registry persists the ID, optional path
+empty at creation. An empty directory is adopted; a non-empty one is
+refused. A directory-iteration failure while checking adoption propagates as
+`VsdbError::Io` with its OS source instead of being reported as a refusal.
+Its resolved path must be disjoint from the base and every other registered
+root. The registry persists the ID, optional path
 and budget, shard count, creation time and pending or established state.
 Back up the base, all explicit roots, and application-owned files from
 the same quiesced generation. Copying the base preserves the registered

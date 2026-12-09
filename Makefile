@@ -11,6 +11,34 @@ export CARGO_NET_GIT_FETCH_WITH_CLI = true
 # and far above the observed peak.
 FD_LIMIT ?= 20000
 
+# Shared descriptor-limit setup for the `test` and `bench` recipes. Raise
+# only the soft limit, to the lesser of FD_LIMIT and the hard limit. An
+# "unlimited" hard limit imposes no cap, an inherited soft limit that is
+# already high enough is preserved, and any invalid input or failed raise
+# aborts the recipe instead of being ignored.
+FD_SETUP = \
+	soft=$$(ulimit -Sn) || exit 1; \
+	hard=$$(ulimit -Hn) || exit 1; \
+	target="$(FD_LIMIT)"; \
+	case "$$target" in \
+		""|*[!0-9]*) echo "FD_LIMIT must be a positive decimal integer, got: '$$target'" >&2; exit 1 ;; \
+	esac; \
+	[ "$$target" -gt 0 ] || { echo "FD_LIMIT must be greater than zero" >&2; exit 1; }; \
+	case "$$hard" in \
+		unlimited) ;; \
+		""|*[!0-9]*) echo "unexpected hard descriptor limit: '$$hard'" >&2; exit 1 ;; \
+		*) [ "$$hard" -lt "$$target" ] && target=$$hard ;; \
+	esac; \
+	case "$$soft" in \
+		unlimited) ;; \
+		""|*[!0-9]*) echo "unexpected soft descriptor limit: '$$soft'" >&2; exit 1 ;; \
+		*[0-9]*) if [ "$$soft" -lt "$$target" ]; then \
+			ulimit -S -n "$$target" || { \
+				echo "cannot raise soft descriptor limit to $$target" >&2; exit 1; \
+			}; \
+		fi ;; \
+	esac
+
 # ---- Main targets ----
 
 lint:
@@ -60,7 +88,7 @@ check-make-isolation:
 	done
 
 test:
-	@ulimit -n $(FD_LIMIT) 2>/dev/null || true; \
+	@$(FD_SETUP); \
 	scratch=$$(mktemp -d /tmp/vsdb-test.XXXXXX) || exit 1; \
 	trap 'rm -rf "$$scratch"' EXIT; \
 	trap 'exit 130' INT; \
@@ -72,7 +100,7 @@ test:
 	cargo test --workspace --doc
 
 bench:
-	@ulimit -n $(FD_LIMIT) 2>/dev/null || true; \
+	@$(FD_SETUP); \
 	scratch=$$(mktemp -d /tmp/vsdb-bench.XXXXXX) || exit 1; \
 	trap 'rm -rf "$$scratch"' EXIT; \
 	trap 'exit 130' INT; \

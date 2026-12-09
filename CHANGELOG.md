@@ -8,13 +8,30 @@ range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-poli
 
 ## [v19.0.9]
 
-Existing v19 stores open in place.
+Existing v19 stores open in place. No persisted bytes required migration.
 
 ### Fixed
 
 - `VecDex::insert_batch` now deduplicates input keys by index without retaining encoded key copies across chunks, bounding preprocessing memory with respect to encoded key size while preserving last-occurrence semantics and preflight error ordering.
 - `SlotDex` now scans level-0 count rows starting at `[0x01]` on reopen, `clone_in`, tier growth, and tier shrink so a count key truncated to its one-byte tag is rejected with `VsdbError::Corrupt`.
-- `Makefile` `test` and `bench` recipes now raise the soft file-descriptor limit for parallel MMDB runs on macOS and accept GNU Make 3.81 dry-run indentation in `check-make-isolation`.
+- `Makefile` `test` and `bench` recipes now raise only the soft file-descriptor limit, capped at the hard limit (an unlimited hard limit is accepted), preserve an already higher soft limit, and fail when the raise cannot be applied. The recipes share one setup definition. A non-numeric, empty, or unlimited `FD_LIMIT` override or an empty `ulimit` result now aborts instead of silently keeping the inherited limit.
+- MPT and SMT proof transport now rejects more than 2,049 nodes or 256 siblings, through both `from_bytes` and direct serde decoding. A sequence whose size hint reports an oversized count is rejected before its vector is allocated; without a usable size hint, the decoder materializes up to the limit and rejects the sequence when it detects an additional element. Valid version-1 proofs and root hashes are unchanged; proof query keys may still exceed 1,024 bytes. Absence proofs can disclose another stored value, now documented in the proofs guide.
+- `DagMapRaw::is_dead` reads metadata, child edges, local values and the owner registry edge from one committed snapshot instead of combining separate reads. A `Clearing` node is not reported as dead while the authenticated owner registry edge still links it, whichever state the owner is in.
+- `VecDex` creation now rejects dimensions whose encoded vector row exceeds `MAX_WRITE_ENTRY_SIZE` with checked arithmetic, while restoration still accepts historical empty indexes with their original `InstanceId`. `try_get` distinguishes an absent key (`Ok(None)`) from a live mapping whose vector row is missing or invalid (`VsdbError::Corrupt`); `get` documents its panic. Cross-namespace copies of namespace-scoped custom metrics are documented as unrestorable and now covered by tests.
+- Read-only `VerMap::verify_and_gc` reports `removed_commits == 0` because it publishes no deletions; writable recovery still reports and publishes real removals.
+- `ensure_root_adoptable` preserves directory-iteration failures as `VsdbError::Io` with the OS source. The unset-`HOME` and unset-`VSDB_BASE_DIR` fallback now exclusively creates a unique owner-only directory under the temporary directory instead of reusing a PID-named path, declining to follow an existing file, directory or symlink.
+- Infallible map, DAG, orphan and codec entry points (`encode_key`, `with_encoded_key`, `encode_value`, live and snapshot reads) document their serialization panics, and `ValueGuard` documents that its drop panics on write-back failure while `commit` returns the error. Added focused tests with deliberately failing serde serializers that exercise the blanket codecs.
+- Persisted `DagMap` `State`, `NsLifecycleState` and `MetricKind` now use explicit wire tags that fix their existing postcard tag assignments in place and reject unknown tags. `MetricKind` also accepts the variant names it serializes, so self-describing formats such as JSON round-trip their variant names, and decodes numeric tags through the identifier access that non-self-describing formats supply.
+- Fixed the redundant explicit intra-doc link that failed the private-items rustdoc build; the private-items documentation gate now passes with warnings denied.
+- `vsdb_core` and `vsdb` crate archives now include the MIT `LICENSE`; CI uses the installed toolchain without `rustup component add`.
+- Test subprocess helpers carry paths as native `OsString`/`PathBuf` values and share a bounded acknowledgment helper. The child publishes the acknowledgment by renaming a staging file into place, and the parent polls the published file until acknowledgment, child exit, or a deadline. The helper rejects a non-UTF-8 payload, fails a durability test unless the reaped writer was terminated by the helper's kill, and attempts to kill and reap the child on every failure path. The helper's self-test runs once rather than in each including binary. The allocator and fallback fixtures no longer round-trip display-formatted paths or parse stdout for them.
+
+### Changed
+
+- `Mapx` fixed-array keys are documented with the serde length bound (0–32); `MapxOrd` documents its explicit order-preserving `[u8; N]` codec for any length.
+- `Clone`, `clone_in` and `Orphan::clone_in` now explain that copying an outer row copies encoded nested collection handles, so nested children remain aliases unless copied explicitly.
+- Restoration guides and the compatibility policy require distinct, stable module-qualified names for persisted schemas and document the sibling-block `type_name` collision.
+- `docs/upgrade.md` and `strata/docs/maps.md` document the open blanket serde codec limitation: affected types, possible row overwrite or unreachable data, and the proposed major-release migration. The blanket `KeyEnDe`/`ValueEnDe` implementations are unchanged pending explicit acceptance.
 
 ## [v19.0.8]
 

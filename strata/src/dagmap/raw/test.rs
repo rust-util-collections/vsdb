@@ -655,6 +655,131 @@ fn is_dead_recognizes_tombstoned_entries() {
 }
 
 #[test]
+fn is_dead_reads_one_committed_snapshot() {
+    use std::sync::mpsc;
+
+    let mut writer = DagMapRaw::new(None);
+    writer.insert(b"only", b"value");
+    let reader = DagMapRaw::from_meta(writer.save_meta().unwrap()).unwrap();
+    assert!(!reader.is_dead());
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        AFTER_CHILDREN_CHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+            }));
+        });
+        let dead = reader.is_dead();
+        AFTER_CHILDREN_CHECK.with(|slot| slot.borrow_mut().take());
+        dead
+    });
+    entered_rx.recv().unwrap();
+    // Every committed state the reader's snapshot can describe has either a
+    // live value or a child; the writer's interleaving is invisible to it.
+    let mut child = DagMapRaw::new(Some(&mut writer));
+    child.insert(b"child", b"value");
+    writer.remove(b"only");
+    resume_tx.send(()).unwrap();
+    assert!(!handle.join().unwrap());
+
+    let mut dead = DagMapRaw::new(None);
+    assert!(dead.is_dead());
+    dead.insert(b"gone", b"value");
+    assert!(!dead.is_dead());
+    dead.remove(b"gone");
+    assert!(dead.is_dead());
+}
+
+#[test]
+fn is_dead_checks_the_owner_edge_of_a_clearing_node() {
+    let mut root = DagMapRaw::new(None);
+    let mut mid = DagMapRaw::new(Some(&mut root));
+    let mut head = DagMapRaw::new(Some(&mut mid));
+    let mid_owner = mid.meta().unwrap().state.owner().unwrap();
+    let head_owner = head.meta().unwrap().state.owner().unwrap();
+
+    // Both nodes are clearing. `mid` still owns its discovery edge to `head`
+    // until `mid` wipes its edges, so `head` is not dead even though it has
+    // no local values or children of its own.
+    let mut mid_meta = mid.meta().unwrap();
+    mid_meta.state = State::Clearing {
+        owner: Some(mid_owner),
+        genesis: root.id(),
+    };
+    mid.set_meta(mid_meta).unwrap();
+    let mut head_meta = head.meta().unwrap();
+    head_meta.state = State::Clearing {
+        owner: Some(head_owner),
+        genesis: root.id(),
+    };
+    head.set_meta(head_meta).unwrap();
+    assert!(mid.child_id(&head).is_some());
+    assert!(
+        !head.is_dead(),
+        "a clearing node linked from a clearing owner is not dead"
+    );
+
+    let original_meta = mid.store.get(META).unwrap();
+    let original_edge = mid.store.get(edge_key(head_owner.edge)).unwrap();
+    mid.store.remove(META);
+    assert!(
+        head.is_dead(),
+        "a missing owner header must not authenticate the edge"
+    );
+    mid.store.insert(edge_key(head_owner.edge), [0xff]);
+    assert!(
+        head.is_dead(),
+        "an unauthenticated edge must not be decoded"
+    );
+    mid.store.insert(edge_key(head_owner.edge), &original_edge);
+    mid.store.insert(META, &original_meta);
+    let mut foreign = mid.meta().unwrap();
+    foreign.magic = [0; 8];
+    mid.store
+        .insert(META, postcard::to_allocvec(&foreign).unwrap());
+    assert!(
+        head.is_dead(),
+        "foreign owner magic must not authenticate the edge"
+    );
+    foreign = postcard::from_bytes(&original_meta).unwrap();
+    foreign.dag_id = head.dag_id.wrapping_add(1);
+    mid.store
+        .insert(META, postcard::to_allocvec(&foreign).unwrap());
+    assert!(
+        head.is_dead(),
+        "foreign DAG ID must not authenticate the edge"
+    );
+    mid.store.insert(edge_key(head_owner.edge), [0xff]);
+    assert!(head.is_dead(), "a foreign owner edge must not be decoded");
+    mid.store.insert(edge_key(head_owner.edge), &original_edge);
+    mid.store.insert(META, [0xff]);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| head.is_dead()))
+            .is_err()
+    );
+    mid.store.insert(META, &original_meta);
+
+    // While `mid` is destroying, its remaining edge still links `head` and
+    // recovery follows it, so `head` stays live until that edge is gone.
+    let mut mid_meta = mid.meta().unwrap();
+    mid_meta.state = State::Destroying(Some(mid_owner));
+    mid.set_meta(mid_meta).unwrap();
+    assert!(mid.child_id(&head).is_some());
+    assert!(
+        !head.is_dead(),
+        "a clearing node linked from a destroying owner is not dead"
+    );
+
+    // Finishing the destroy removes the edge; then `head` is dead.
+    mid.destroy();
+    assert!(mid.child_id(&head).is_none());
+    assert!(head.is_dead(), "an unlinked clearing node is dead");
+}
+
+#[test]
 fn get_mut_tombstone_edit_during_panic_does_not_abort() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -1218,7 +1343,13 @@ fn partial_markers_and_intermediate_destroy_preserve_merged_state_and_retry() {
     assert_eq!(recovered3.id(), root3.id());
     assert_merged_view(&recovered3);
     assert_merged_view(&survivor3);
-    assert!(head3.is_dead());
+    // `mid3` is still destroying and its edge to `head3` remains, so
+    // recovery can still follow it and `head3` is not dead yet.
+    assert!(mid3.child_id(&head3).is_some());
+    assert!(!head3.is_dead(), "a linked clearing node is not dead");
+    mid3.destroy();
+    assert!(mid3.child_id(&head3).is_none());
+    assert!(head3.is_dead(), "an unlinked clearing node is dead");
 }
 
 #[test]
@@ -1262,6 +1393,8 @@ thread_local! {
     static FAIL_META_READ: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static AFTER_CHILD_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_CHILDREN_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn before_meta_read(id: u64) -> Result<()> {
@@ -1274,6 +1407,13 @@ pub(super) fn before_meta_read(id: u64) -> Result<()> {
 /// Pauses a read between its local child lookup and the next lineage read.
 pub(super) fn after_child_lookup() {
     if let Some(hook) = AFTER_CHILD_LOOKUP.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Pauses `is_dead` after its child-edge check, before its value scan.
+pub(super) fn after_children_check() {
+    if let Some(hook) = AFTER_CHILDREN_CHECK.with(|slot| slot.borrow_mut().take()) {
         hook();
     }
 }
@@ -1635,6 +1775,10 @@ fn destroy_subtree_never_unlinks_parent_before_wiping_edges_and_marking_destroye
             target.meta().unwrap().state,
             State::Destroying(Some(_))
         ));
+        assert!(
+            !target.is_dead(),
+            "a destroying target is still linked from its parent"
+        );
 
         if retry_via_parent {
             root.prune_children_include(&[target_token]);
@@ -1660,6 +1804,10 @@ fn destroy_subtree_never_unlinks_parent_before_wiping_edges_and_marking_destroye
     assert!(mid.no_children());
     assert!(root.child_id(&mid).is_some());
     assert!(matches!(mid.meta().unwrap().state, State::Clearing { .. }));
+    assert!(
+        !mid.is_dead(),
+        "a clearing node still linked from its parent is not dead"
+    );
     mid.destroy();
     assert!(root.child_id(&mid).is_none());
     assert!(matches!(mid.meta().unwrap().state, State::Clearing { .. }));
@@ -1803,4 +1951,45 @@ fn clone_in_propagates_os_randomness_failure_before_copying() {
     drop(copy);
     ns.close().unwrap();
     Namespace::destroy(id).unwrap();
+}
+
+#[test]
+fn persisted_state_tags_are_frozen() {
+    let cases = [
+        (State::Root, vec![0u8]),
+        (State::Child(Parent { map: 7, edge: 9 }), vec![1, 7, 9]),
+        (
+            State::Clearing {
+                owner: Some(Parent { map: 1, edge: 2 }),
+                genesis: 3,
+            },
+            vec![2, 1, 1, 2, 3],
+        ),
+        (
+            State::Clearing {
+                owner: None,
+                genesis: 0,
+            },
+            vec![2, 0, 0],
+        ),
+        (
+            State::Destroying(Some(Parent { map: 4, edge: 5 })),
+            vec![3, 1, 4, 5],
+        ),
+        (State::Destroying(None), vec![3, 0]),
+        (State::Destroyed, vec![4]),
+    ];
+    for (state, bytes) in cases {
+        assert_eq!(postcard::to_allocvec(&state).unwrap(), bytes);
+        assert_eq!(postcard::from_bytes::<State>(&bytes).unwrap(), state);
+    }
+    assert!(postcard::from_bytes::<State>(&[5]).is_err());
+
+    let frozen = [b"VSDAGN01".as_slice(), &[7, 3, 1, 1, 2]].concat();
+    let meta: NodeMeta = postcard::from_bytes(&frozen).unwrap();
+    assert_eq!(meta.magic, MAGIC);
+    assert_eq!(meta.dag_id, 7);
+    assert_eq!(meta.next_edge_id, 3);
+    assert_eq!(meta.state, State::Child(Parent { map: 1, edge: 2 }));
+    assert_eq!(postcard::to_allocvec(&meta).unwrap(), frozen);
 }

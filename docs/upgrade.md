@@ -29,3 +29,81 @@ Both conversion paths use the converter on the v18 maintenance branch.
 To roll back, restore all backed-up directories and
 application records together. Writes accepted after the backup need to be
 reconciled separately.
+
+### VecDex dimensions
+
+`VecDex::new*` rejects a dimension whose encoded vector row exceeds
+`MAX_WRITE_ENTRY_SIZE`; for `f32` the limit is 16,777,193 and for `f64`
+8,388,596. The check applies to creation only. `VecDex::from_meta` still
+restores a historical empty index whose dimension exceeds the bound and keeps
+its original `InstanceId`, so existing handles remain valid. Reading such an
+index works, but adding a vector whose row does not fit fails. Rejecting those
+handles on restore would require an explicit compatibility decision.
+
+## Blanket serde codec limitations
+
+> Status: **open, not migrated**. The blanket `KeyEnDe` and `ValueEnDe`
+> implementations for any serde type remain in this release. Replacing them
+> is a public-API and wire-format break that requires explicit acceptance;
+> until then, keep the current release and apply the checks below.
+
+The blanket codecs assume every serde representation is canonical, injective
+and decodable. Known counterexamples:
+
+- `SocketAddrV6` serialization omits `flowinfo` and `scope_id`: distinct
+  addresses can share one key row and stored values lose those fields.
+- Equal `PathBuf` spellings such as `"a/b"` and `"a//b"` encode differently
+  and occupy separate rows.
+- An exhausted range `255u8..=255u8` and a fresh `0u8..=255u8` both encode
+  as `[0, 255]`; the exhausted value decodes as nonempty.
+- `serde_json::Value::Bool(false)` and numeric zero both encode as `[0]`, and
+  a postcard reader cannot decode a successfully encoded JSON number.
+- VecDex batch insertion can collapse distinct keys whose encodings collide.
+
+These produce overwritten or unreachable rows plus unreadable or altered
+values. The affected stores and exports are those written by releases that
+used the blanket serde codecs; postcard was introduced in v12, so v12 through
+v19 data needs inspection. A store is not automatically corrupt, but every
+such store must be checked before relying on the invariants below.
+
+Recovery differs by case:
+
+- Overwritten rows (socket addresses, range or boolean aliases) already lost
+  the earlier value. A raw export preserves only the surviving bytes; recover
+  the overwritten value from an independent source before import.
+- `serde_json::Value` numbers written by the old version cannot be decoded by
+  its own typed reader. Export them raw to preserve the bytes, then
+  reconstruct the original values from the system that produced them.
+- Equal `PathBuf` spellings that normalize to one key must keep both original
+  spellings during export. Detect and resolve the conflict before rewriting
+  either key; do not normalize keys before the export is complete.
+- Collection handles nested in a value remain valid only while the
+  application value keeps the same Rust type name and encoding. A serialized
+  handle stores the source map ID and namespace ID. Importing an outer value
+  verbatim into a fresh root keeps those source IDs, so it reopens the
+  original collection or, if the destination reuses that prefix, an unrelated
+  one. Recreate nested collections in the destination, re-encode their
+  handles inside the outer values, and remap saved application `InstanceId`
+  values to the imported collections; do not copy embedded handles across
+  roots.
+
+An old-version typed export can panic while decoding these rows, so export
+raw wherever a typed read fails, and treat `SocketAddrV6`, ranges,
+`serde_json::Value` and non-canonical `PathBuf` as requiring explicit
+reconstruction rather than automatic conversion.
+
+The proposed migration replaces automatic serde eligibility with explicit
+canonical codecs for supported types and an application opt-in wrapper with
+separate canonical-key and lossless-value obligations. It requires a major
+release. Back up the universe and application records, export raw through the
+old version, reconstruct the irrecoverable values above, remap or recreate
+nested collection handles and saved application IDs, resolve key collisions,
+and import into a fresh root. That release must write a format marker that
+the old reader rejects, while the new reader rejects incompatible historical
+data and accepts its own format, so an old process cannot open the new root
+and a new process can reopen the migrated one. Verify representative queries,
+and keep the old export for rollback. Applications must also confirm that a
+persisted value type does not change a nested field's encoding while keeping
+its Rust type name, because the current handle check still accepts the same
+type tag. The `docs/audit.md` critical entry stays open until that change is
+accepted and implemented.

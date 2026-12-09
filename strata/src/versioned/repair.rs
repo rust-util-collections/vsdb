@@ -204,11 +204,14 @@ impl<K, V> VerMap<K, V> {
             }
             if let Some(&owners) = counts.get(&id) {
                 roots.push(commit.root);
-                if owners != commit.ref_count {
+                if writable && owners != commit.ref_count {
                     commit.ref_count = owners;
                     edits.write_commit(&commit);
                 }
-            } else {
+            } else if writable {
+                // A read-only verification publishes no deletion, so it
+                // neither stages these rows nor reports the commit as
+                // removed.
                 if commit.root != EMPTY_ROOT {
                     orphan_roots.push(commit.root);
                 }

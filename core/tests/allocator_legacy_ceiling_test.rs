@@ -19,10 +19,15 @@ fn missing_child(phase: &str, base: &Path) -> Output {
         .unwrap()
 }
 
+/// Extracts the value after `key` from child stdout.
+///
+/// The marker may be preceded by a libtest harness prefix (for example with
+/// `RUST_TEST_THREADS=1` and `--nocapture`), so search anywhere in the line
+/// instead of requiring the marker at column zero.
 fn missing_line<'a>(stdout: &'a str, key: &str) -> &'a str {
     stdout
         .lines()
-        .find_map(|line| line.strip_prefix(key))
+        .find_map(|line| line.find(key).map(|position| &line[position + key.len()..]))
         .unwrap_or_else(|| panic!("missing {key} in stdout: {stdout}"))
         .trim()
 }
@@ -33,7 +38,7 @@ fn missing_line<'a>(stdout: &'a str, key: &str) -> &'a str {
 #[test]
 fn missing_ceiling_does_not_reuse_live_prefix() {
     if let Ok(phase) = env::var(MISSING_PHASE) {
-        let base = PathBuf::from(env::var(MISSING_BASE).unwrap());
+        let base = PathBuf::from(env::var_os(MISSING_BASE).unwrap());
         vsdb_configure(VsdbOptions::new(&base)).unwrap();
         match phase.as_str() {
             "seed" => {
@@ -42,7 +47,9 @@ fn missing_ceiling_does_not_reuse_live_prefix() {
                 map.insert(b"k", b"v");
                 let info = Namespace::list().unwrap().pop().unwrap();
                 println!("PREFIX={}", map.instance_id().map_id);
-                println!("ROOT={}", info.path.display());
+                // Carry the namespace ID rather than a display()-lossy path;
+                // the parent derives the root from the universe base.
+                println!("NS={}", info.id);
                 println!("SHARDS={}", info.shards);
             }
             "reopen" => {
@@ -67,8 +74,9 @@ fn missing_ceiling_does_not_reuse_live_prefix() {
     assert!(output.status.success(), "seed phase failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let prefix: u64 = missing_line(&stdout, "PREFIX=").parse().unwrap();
-    let root = PathBuf::from(missing_line(&stdout, "ROOT="));
+    let ns: u64 = missing_line(&stdout, "NS=").parse().unwrap();
     let shards: u64 = missing_line(&stdout, "SHARDS=").parse().unwrap();
+    let root = base.join("__NAMESPACES__").join(format!("{ns:016x}"));
 
     fs::remove_file(base.join("__SYSTEM__/__prefix_ceiling__")).unwrap();
 
@@ -116,10 +124,12 @@ fn keyless_child(test: &str, phase: &str, base: &Path, parent_file: &Path) -> Ou
         .unwrap()
 }
 
+/// Extracts the value after `key` from child stdout, tolerating a libtest
+/// harness prefix before the marker.
 fn keyless_line<'a>(stdout: &'a str, key: &str) -> &'a str {
     stdout
         .lines()
-        .find_map(|line| line.strip_prefix(key))
+        .find_map(|line| line.find(key).map(|position| &line[position + key.len()..]))
         .unwrap_or_else(|| panic!("missing {key} in stdout: {stdout}"))
         .trim()
 }
@@ -130,7 +140,7 @@ fn keyless_line<'a>(stdout: &'a str, key: &str) -> &'a str {
 #[test]
 fn missing_ceiling_does_not_reuse_handle_in_value() {
     if let Ok(phase) = env::var(KEYLESS_PHASE) {
-        let base = PathBuf::from(env::var(KEYLESS_BASE).unwrap());
+        let base = PathBuf::from(env::var_os(KEYLESS_BASE).unwrap());
         vsdb_configure(VsdbOptions::new(&base)).unwrap();
         match phase.as_str() {
             "seed" => {
@@ -142,7 +152,7 @@ fn missing_ceiling_does_not_reuse_handle_in_value() {
                 let child = MapxRaw::new();
                 let child_bytes = postcard::to_allocvec(&child).unwrap();
                 keeper.insert(b"child", &child_bytes);
-                let parent_file = PathBuf::from(env::var(KEYLESS_PARENT).unwrap());
+                let parent_file = PathBuf::from(env::var_os(KEYLESS_PARENT).unwrap());
                 fs::write(&parent_file, postcard::to_allocvec(&keeper).unwrap())
                     .unwrap();
                 println!("CHILD={}", child.instance_id().map_id);
@@ -152,7 +162,7 @@ fn missing_ceiling_does_not_reuse_handle_in_value() {
                 // hide a prefix the scan never observed.
                 let mut fresh = MapxRaw::new();
                 fresh.insert(b"k", b"fresh");
-                let parent_file = PathBuf::from(env::var(KEYLESS_PARENT).unwrap());
+                let parent_file = PathBuf::from(env::var_os(KEYLESS_PARENT).unwrap());
                 let parent: MapxRaw =
                     postcard::from_bytes(&fs::read(&parent_file).unwrap()).unwrap();
                 let child_bytes = parent.get(b"child").unwrap();
@@ -208,7 +218,7 @@ fn missing_ceiling_does_not_reuse_handle_in_value() {
 #[test]
 fn missing_ceiling_does_not_reuse_handle_in_custom_dir() {
     if let Ok(phase) = env::var(KEYLESS_PHASE) {
-        let base = PathBuf::from(env::var(KEYLESS_BASE).unwrap());
+        let base = PathBuf::from(env::var_os(KEYLESS_BASE).unwrap());
         vsdb_configure(VsdbOptions::new(&base)).unwrap();
         match phase.as_str() {
             "seed" => {
@@ -296,7 +306,7 @@ fn near_max_child(phase: &str, base: &Path, arg: &str) -> Output {
 #[test]
 fn near_u64_max_ceiling_does_not_wrap_or_reissue_prefixes() {
     if let Ok(phase) = env::var(NEAR_MAX_PHASE) {
-        let base = PathBuf::from(env::var(NEAR_MAX_BASE).unwrap());
+        let base = PathBuf::from(env::var_os(NEAR_MAX_BASE).unwrap());
         let arg = env::var(NEAR_MAX_ARG).unwrap();
         vsdb_configure(VsdbOptions::new(&base)).unwrap();
         match phase.as_str() {
@@ -426,7 +436,7 @@ fn near_u64_max_ceiling_does_not_wrap_or_reissue_prefixes() {
 #[test]
 fn missing_ceiling_ignores_impossible_u64_max_in_opaque_bytes() {
     if let Ok(phase) = env::var("VSDB_OPAQUE_MAX_PHASE") {
-        let base = PathBuf::from(env::var("VSDB_OPAQUE_MAX_BASE").unwrap());
+        let base = PathBuf::from(env::var_os("VSDB_OPAQUE_MAX_BASE").unwrap());
         let arg = env::var("VSDB_OPAQUE_MAX_ARG").unwrap_or_default();
         match phase.as_str() {
             "seed" => {

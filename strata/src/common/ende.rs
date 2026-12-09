@@ -15,7 +15,9 @@ use std::{
 };
 
 /// Equal keys must have identical encodings, and distinct keys must encode
-/// differently. The serde blanket requires `Eq + Hash`.
+/// differently. The serde blanket requires `Eq + Hash`. It also requires
+/// `Deserialize`, and serde implements fixed arrays only through length 32,
+/// so `[u8; N]` with `N > 32` needs an ordered map's codec instead.
 ///
 /// ```compile_fail
 /// vsdb::Mapx::<f64, u64>::new(); // NaN prevents f64 from implementing Eq.
@@ -27,11 +29,28 @@ use std::{
 pub trait KeyEnDe: Eq + Sized {
     /// Appends the key encoding to a reusable destination.
     fn encode_key_into(&self, dst: &mut Vec<u8>) -> Result<()>;
+    /// Encodes this key, panicking if the codec fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`encode_key_into`](Self::encode_key_into) returns an
+    /// error, for example on a non-UTF-8 `PathBuf` or a pre-epoch
+    /// `SystemTime` under the blanket serde codec. Use
+    /// [`try_with_encoded_key`](Self::try_with_encoded_key) to observe the
+    /// failure.
     fn encode_key(&self) -> RawBytes {
         let mut dst = Vec::new();
         self.encode_key_into(&mut dst).expect("vsdb: encode key");
         dst
     }
+    /// Invokes `f` on the encoded key bytes, panicking if encoding fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the key cannot be serialized (see
+    /// [`encode_key`](Self::encode_key)). Use
+    /// [`try_with_encoded_key`](Self::try_with_encoded_key) for the fallible
+    /// form.
     fn with_encoded_key<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         f(&self.encode_key())
     }
@@ -47,6 +66,13 @@ pub trait KeyEnDe: Eq + Sized {
 /// Codec for persisted values. Encoding into a caller-supplied buffer is fallible.
 pub trait ValueEnDe: Sized {
     fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()>;
+    /// Encodes this value, panicking if the codec fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`encode_value_into`](Self::encode_value_into) returns an
+    /// error. Use [`encode_value_into`](Self::encode_value_into) to observe
+    /// the failure instead.
     fn encode_value(&self) -> RawBytes {
         let mut dst = Vec::new();
         self.encode_value_into(&mut dst)
@@ -177,6 +203,10 @@ borrowed_keys!(Box<str>, str);
 borrowed_keys!(Vec<u8>, [u8]);
 borrowed_keys!(Box<[u8]>, [u8]);
 
+/// Borrowed slice lookups for fixed-array keys.
+///
+/// The `Self: KeyEnDe` bound holds through the serde blanket only for
+/// `N <= 32`; longer arrays use [`KeyEnDeOrdered`]'s `[u8; N]` support.
 impl<const N: usize> KeyLookup<[u8]> for [u8; N]
 where
     Self: KeyEnDe,

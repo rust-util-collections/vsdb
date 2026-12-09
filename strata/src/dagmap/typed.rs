@@ -54,12 +54,16 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
     ///
     /// # Panics
     ///
-    /// Panics on a storage read failure, metadata that does not decode, or a
-    /// value that cannot be decoded.
+    /// Panics if the key cannot be serialized, on a storage read failure,
+    /// metadata that does not decode, or a value that cannot be decoded.
     pub fn get(&self, key: &K) -> Option<V> {
         key.with_encoded_key(|k| self.inner.get(k))
     }
     /// Edits a local override.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be serialized or on a storage read failure.
     pub fn get_mut(&mut self, key: &K) -> Option<ValueMut<'_, V>> {
         key.with_encoded_key(|k| self.inner.get_mut(k))
     }
@@ -77,10 +81,23 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
         key.try_with_encoded_key(|k| self.inner.update(k, edit))
     }
     /// Stores an override on this node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key or value cannot be serialized, if the node is in
+    /// read-only mode, or if the engine rejects the write. Use
+    /// [`KeyEnDe::try_with_encoded_key`] or [`ValueEnDe::encode_value_into`]
+    /// to observe a serialization failure.
     pub fn insert(&mut self, key: &K, v: &V) {
         key.with_encoded_key(|k| self.inner.insert(k, v))
     }
     /// Masks this key on this node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key cannot be serialized or if the engine rejects the
+    /// write. Use [`KeyEnDe::try_with_encoded_key`] to observe a
+    /// serialization failure first.
     pub fn remove(&mut self, key: &K) {
         key.with_encoded_key(|k| self.inner.remove(k))
     }

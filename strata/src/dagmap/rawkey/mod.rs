@@ -226,6 +226,12 @@ where
     }
 
     /// Sets the local value for `key`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the value cannot be serialized, if the node is in read-only
+    /// mode, or if the engine rejects the write. Use
+    /// [`ValueEnDe::encode_value_into`] to observe a serialization failure.
     #[inline(always)]
     pub fn insert(&mut self, key: impl AsRef<[u8]>, value: &V) {
         self.inner.insert(key, value.encode_value())

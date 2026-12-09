@@ -53,7 +53,10 @@ hashes, proof verification and serialization when changing hash or transport cod
 - **Nominal type tags:** `VSTYPE04` hashes the fully qualified Rust type name
   (including generic arguments) with FNV-1a. Moving or renaming a persisted
   type can change its tag. Applications version their value schemas under
-  a stable type name.
+  a stable type name. Distinct persisted schemas need distinct, stable
+  module-qualified names: Rust can report the same `type_name` for types
+  declared in sibling blocks, and equal names produce equal tags. The name is
+  an identity check, not a schema fingerprint.
 - **Strict EOF decoding:** Decode metadata files, frames, canonical keys, and values with `postcard::take_from_bytes` and reject non-empty trailing slices (`postcard::from_bytes` silently ignores trailing bytes and can truncate evolved structs on `ValueGuard` write-back).
 
 ## Accepted breaks

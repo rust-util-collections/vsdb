@@ -1,4 +1,4 @@
-use super::store::{COMMIT, HEAD, HEADER, Header, by_name, row};
+use super::store::{COMMIT, HEAD, HEADER, Header, NAME, by_name, row};
 use super::{BranchId, CommitId, DiffEntry, NO_COMMIT, map::VerMap};
 use crate::common::error::VsdbError;
 use std::ops::Bound;
@@ -5089,6 +5089,25 @@ fn map_with_unreachable_commit() -> (VerMap<u32, u32>, CommitId, CommitId) {
     (map, live, orphan)
 }
 
+/// Like [`map_with_unreachable_commit`], but the branch index is consistent:
+/// the side branch's head, name and by-name rows are all removed. Read-only
+/// recovery accepts this fixture instead of demanding writable index repair.
+fn map_with_consistent_unreachable_commit() -> (VerMap<u32, u32>, CommitId, CommitId) {
+    let mut map = VerMap::<u32, u32>::new();
+    let main = map.main_branch();
+    map.insert(main, &1, &10).unwrap();
+    let live = map.commit(main).unwrap();
+    let side = map.create_branch("side", main).unwrap();
+    map.insert(side, &2, &20).unwrap();
+    let orphan = map.commit(side).unwrap();
+    map.tree.nodes.remove(row(HEAD, side.raw()));
+    map.tree.nodes.remove(row(NAME, side.raw()));
+    map.tree.nodes.remove(by_name("side"));
+    map.tree.nodes.try_sync_wal().unwrap();
+    assert_eq!(map.at(orphan).unwrap().get(&2), Some(20));
+    (map, live, orphan)
+}
+
 #[test]
 fn interrupted_repair_leaves_only_unreachable_pages() {
     use crate::basic::persistent_btree::object_key;
@@ -5141,6 +5160,67 @@ fn writable_reopen_sweeps_orphans_outside_a_valid_checkpoint() {
     assert!(reopened.get_commit(orphan).is_none());
     assert!(!reopened.tree.nodes.contains_key(key));
     assert_eq!(reopened.at(live).unwrap().get(&1), Some(10));
+}
+
+#[test]
+fn writable_recovery_counts_published_commit_removals_once() {
+    let (mut map, _live, orphan) = map_with_unreachable_commit();
+    assert_eq!(map.verify_and_gc().unwrap().removed_commits, 1);
+    assert!(map.get_commit(orphan).is_none());
+    assert_eq!(map.verify_and_gc().unwrap().removed_commits, 0);
+}
+
+#[test]
+fn read_only_verify_and_gc_reports_only_retained_state() {
+    use std::{env, fs, path::PathBuf, process::Command};
+
+    const PROBE: &str = "VSDB_READ_ONLY_GC_COUNT_TEST";
+    if let Some(mode) = env::var_os(PROBE) {
+        let root = PathBuf::from(env::var_os("VSDB_BASE_DIR").unwrap());
+        let token = root.join("token");
+        if mode == "write" {
+            crate::vsdb_configure(crate::VsdbOptions::new(&root)).unwrap();
+            let (map, _live, orphan) = map_with_consistent_unreachable_commit();
+            let id = map.save_meta().unwrap();
+            fs::write(token, format!("{id} {orphan}")).unwrap();
+            return;
+        }
+        crate::vsdb_configure(crate::VsdbOptions::read_only(&root)).unwrap();
+        let saved = fs::read_to_string(token).unwrap();
+        let (id, orphan) = saved.split_once(' ').unwrap();
+        let id: crate::InstanceId = id.parse().unwrap();
+        let orphan = CommitId::from_raw(orphan.parse::<u64>().unwrap());
+        let mut map = VerMap::<u32, u32>::from_meta(id).unwrap();
+        assert!(map.get_commit(orphan).is_some());
+        for _ in 0..2 {
+            let stats = map.verify_and_gc().unwrap();
+            assert_eq!(stats.removed_commits, 0);
+        }
+        // The commit row and its data remain; read-only verification only
+        // rebuilt the in-memory reference counts.
+        assert!(map.get_commit(orphan).is_some());
+        return;
+    }
+
+    let root =
+        env::temp_dir().join(format!("vsdb-readonly-gc-{}", rand::random::<u128>()));
+    for mode in ["write", "read"] {
+        let out = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "versioned::test::read_only_verify_and_gc_reports_only_retained_state",
+            ])
+            .env(PROBE, mode)
+            .env("VSDB_BASE_DIR", &root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn repair_legacy_orphan_after(fail: impl FnOnce(&mut VerMap<u32, u32>)) {

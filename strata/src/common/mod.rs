@@ -176,6 +176,11 @@ pub(crate) fn try_os_random_below(bound: u64) -> Result<u64> {
 /// happen to overlap. Moving a persisted type therefore needs an explicit
 /// migration. This is an identity check, not a schema fingerprint: changing
 /// fields while retaining the same type name still requires schema versioning.
+///
+/// `type_name` is not a unique identifier: distinct types declared in sibling
+/// blocks of one function can report the same path and therefore the same
+/// tag. Persisted application schemas must use distinct, stable
+/// module-qualified names; the format cannot detect such a collision.
 pub(crate) fn type_tag<T: ?Sized>() -> u64 {
     fnv1a64(type_name::<T>().as_bytes())
 }
@@ -377,6 +382,10 @@ mod type_tag_test {
         let frame = postcard::to_allocvec(&m).unwrap();
         assert_eq!(frame.len(), 37);
         assert_eq!(&frame[1..9], PREFIX_FRAME_MAGIC);
+        // Pin the persisted eight-byte type tag. A change to the hash or its
+        // derivation would otherwise pass while making saved handles
+        // unrestorable.
+        assert_eq!(&frame[9..17], &[0, 77, 7, 159, 175, 138, 20, 199]);
         assert_eq!(&frame[17..25], &m.instance_id().map_id.to_le_bytes());
         let restored: Mapx<u8, u8> = postcard::from_bytes(&frame).unwrap();
         assert_eq!(restored.get(&7), Some(11));

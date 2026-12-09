@@ -20,7 +20,10 @@ packs. Alg-4 heuristic prune. Sealed f32/f64 scalar encodings. `VecDexDyn` is a 
 **VD3 Maps inverse** — key↔node↔info consistent through insert/remove/compact.
   Searches report live metadata naming a missing `[0x00]` vector row, or a
   `[0x04]` node-info ID at or above `next_node_id`, as `Corrupt`; stale
-  non-entry adjacency IDs stay tolerated. Removal reconnects only distinct live
+  non-entry adjacency IDs stay tolerated. Point reads use one snapshot:
+  `try_get` returns `Ok(None)` only for an absent mapping and `Corrupt` for a
+  live mapping whose vector row is missing, undecodable or the wrong width.
+  The infallible `get` panics on corruption. Removal reconnects only distinct live
   former neighbors, so a stale, duplicate or self reference cannot publish a
   zombie adjacency row.
 
@@ -37,7 +40,7 @@ tested. Raw predicates receive the bytes produced by `K::encode_key`.
 `search_with_raw_filter` decodes only final hits. Check typed and raw filters
 on the same captured view, including after the writer changes the live index.
 
-**VD6 Schema** — persisted configuration (`[0x06]` `META_KEY`, bound into `VSTYPE04` via 8-byte Keccak256) includes dimension, scalar width, nominal `type_tag`, `HnswConfig`, and metric parameters. `VecDexDyn` selects runtime metrics via `VecDexDyn::new_with_metric`; keep `MetricKind` discriminants (`0 = L2, 1 = Cosine, 2 = InnerProduct`, pinned in `dyn_wire_tags_are_frozen`) frozen/append-only and reject unknown tags or trailing schema bytes. Creation serializes the metric schema once in the target namespace and stores the 9-byte binding; `save_meta`, postcard serialization, `clone_in` and `Clone` reuse it without re-running the metric serializer. Restore deserializes the persisted metric parameters inside the store's owning namespace, and a cross-namespace `clone_in` preserves the source metric parameters.
+**VD6 Schema** — persisted configuration (`[0x06]` `META_KEY`, bound into `VSTYPE04` via 8-byte Keccak256) includes dimension, scalar width, nominal `type_tag`, `HnswConfig`, and metric parameters. `VecDexDyn` selects runtime metrics via `VecDexDyn::new_with_metric`; keep `MetricKind` discriminants (`0 = L2, 1 = Cosine, 2 = InnerProduct`, pinned in `dyn_wire_tags_are_frozen`) frozen/append-only and reject unknown tags or trailing schema bytes. Creation serializes the metric schema once in the target namespace and stores the 9-byte binding; `save_meta`, postcard serialization, `clone_in` and `Clone` reuse it without re-running the metric serializer. Restore deserializes the persisted metric parameters inside the store's owning namespace, and a cross-namespace `clone_in` preserves the source metric parameters; a namespace-scoped metric therefore copies successfully but fails to reopen in the destination (`Encoding`). Creation-only row-size validation (`dim × size_of::<S>() + prefix + 9` against `MAX_WRITE_ENTRY_SIZE`) must stay separate from restore validation: historical oversized empty schemas still reopen with their original `InstanceId` but cannot accept a vector.
 
 ## MMDB query boundary
 

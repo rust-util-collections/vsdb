@@ -231,8 +231,12 @@ in memory and returns `VsdbError::Corrupt` if the branch-name index requires
 repair. A writable reopen rebuilds that index from the branch records.
 
 `from_meta_verified(id)` and `verify_and_gc()` also verify reachable pages,
-blob references, separators, child heights and occupancy. The latter reports live object
-and commit counts and identified orphan commits. [Recovery implementation](../src/versioned/repair.rs)
+blob references, separators, child heights and occupancy. The latter reports
+live object and commit counts. `GcStats::removed_commits` counts only
+removals that were actually published. A read-only verification does not
+stage the unreachable commit deletions it finds, so it reports zero even when
+orphan commit rows remain until a writable recovery removes them.
+[Recovery implementation](../src/versioned/repair.rs)
 
 ## Garbage collection
 

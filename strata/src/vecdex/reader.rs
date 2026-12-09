@@ -61,13 +61,23 @@ impl<K: KeyEnDe, D: DistanceMetric<S>, S: Scalar> VecDexReadView<'_, K, D, S> {
 
     /// Gets a vector by its user key.
     ///
-    /// Panics if the stored forward mapping or vector has an invalid width.
+    /// # Panics
+    ///
+    /// Panics if the key cannot be encoded, a storage read fails, or a live
+    /// forward mapping's vector row is missing or invalid. An absent key
+    /// returns `None` without panicking. Use [`try_get`](Self::try_get) for
+    /// the fallible form.
     pub fn get(&self, key: &K) -> Option<Vec<S>> {
-        let id = decode_node_id(&self.raw.get(user_key(&key.encode_key()))?)
-            .expect("VecDex: corrupt forward mapping");
-        self.raw.get(node_key(TAG_VEC, id)).map(|bytes| {
-            decode_vector(&bytes, self.dim).expect("VecDex: corrupt vector")
-        })
+        self.try_get(key).expect("VecDex: point read failed")
+    }
+
+    /// Fallible form of [`get`](Self::get).
+    ///
+    /// Returns `Ok(None)` for a key that has no forward mapping and
+    /// [`VsdbError::Corrupt`] when a live mapping's vector row is missing or
+    /// has an invalid width.
+    pub fn try_get(&self, key: &K) -> Result<Option<Vec<S>>> {
+        point_lookup(&self.raw, key, self.dim)
     }
 
     /// Iterates the key and vector pairs visible at this view's sequence number.

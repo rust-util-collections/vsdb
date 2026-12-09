@@ -23,6 +23,17 @@ impl RawValueSlot for mapx_raw::ValueMut<'_> {
 /// example inside a destructor — writes back normally. A panic the caller
 /// catches while the guard remains alive cannot be observed by the guard, so
 /// its later drop writes the edit back normally.
+///
+/// # Panics
+///
+/// Dropping a dirty or vacant guard writes it back and panics if that
+/// write-back fails, for example when the value cannot be serialized or the
+/// engine rejects the write. A guard whose drop runs while an intervening
+/// panic is still unwinding skips write-back instead. A guard that survives a
+/// panic the caller catches is not itself interrupted, so its normal drop
+/// attempts write-back and panics on a serialization or storage failure. Call
+/// [`commit`](Self::commit) to receive the write-back error instead of
+/// panicking.
 #[derive(Debug)]
 pub struct ValueGuard<V: ValueEnDe, S: RawValueSlot> {
     value: Option<V>,
@@ -97,6 +108,11 @@ impl<V: ValueEnDe, S: RawValueSlot> ValueGuard<V, S> {
         }
         Ok(())
     }
+    /// Writes the buffered edit back, returning any serialization or storage
+    /// error instead of panicking. An encoding failure occurs before
+    /// publication and leaves the previously stored bytes in place; a
+    /// persistence failure after WAL append begins has an ambiguous recovery
+    /// outcome. The guard is consumed either way.
     pub fn commit(mut self) -> Result<()> {
         self.write()
     }

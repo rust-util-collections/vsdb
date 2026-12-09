@@ -57,6 +57,39 @@ fn mapx_wrong_length_slices_cannot_address_array_keys() {
 }
 
 #[test]
+fn mapx_array_key_codec_bound_is_length_32() {
+    use vsdb::KeyEnDe;
+
+    common::setup();
+    let key = [7u8; 32];
+    assert_eq!(key.encode_key(), key.to_vec());
+    let mut map: Mapx<[u8; 32], u32> = Mapx::new();
+    map.insert(&key, &9);
+    assert_eq!(map.get(key.as_slice()), Some(9));
+    assert_eq!(map.get(&[7u8; 31][..]), None);
+    assert_eq!(map.get(&[7u8; 33][..]), None);
+    assert_eq!(map.get(&key), Some(9));
+}
+
+#[test]
+fn mapx_ord_array_keys_support_lengths_above_serde_limit() {
+    use vsdb::KeyEnDeOrdered;
+
+    common::setup();
+    let a = [3u8; 33];
+    let b = [4u8; 33];
+    assert_eq!(a.to_bytes(), a.to_vec());
+    let mut map: MapxOrd<[u8; 33], u32> = MapxOrd::new();
+    map.insert(&b, &2);
+    map.insert(&a, &1);
+    assert_eq!(map.get(a.as_slice()), Some(1));
+    assert_eq!(map.get(&[3u8; 32][..]), None);
+    assert_eq!(map.first(), Some((a, 1)));
+    assert_eq!(map.last(), Some((b, 2)));
+    assert_eq!(map.range(a..=b).count(), 2);
+}
+
+#[test]
 fn mapx_empty_array_slice_queries() {
     common::setup();
     let mut map: Mapx<[u8; 0], u32> = Mapx::new();

@@ -135,6 +135,13 @@ macro_rules! define_map_wrapper {
             /// The copy runs in bounded chunks (never buffering the
             /// whole map in memory).
             ///
+            /// Copying an outer row copies its encoded value. When that value
+            /// is itself a serialized collection handle, the copied row still
+            /// names the source child: nested collections are aliases, not
+            /// recursive copies. Copy each nested collection explicitly with
+            /// its own `clone_in` when the destination must be storage-
+            /// independent.
+            ///
             /// # Errors
             ///
             /// Returns [`VsdbError::ReadOnly`](vsdb_core::VsdbError::ReadOnly)
@@ -231,6 +238,10 @@ macro_rules! define_map_wrapper {
 
         impl<$($wrapper_generics),*> Clone for $wrapper_name<$($wrapper_generics),*>
         {
+            /// Deep-copies this map's rows into its own namespace. A nested
+            /// collection stored as a value is copied as its encoded handle,
+            /// so it still refers to the source child; see
+            /// [`clone_in`](Self::clone_in) for explicit child copies.
             fn clone(&self) -> Self {
                 Self {
                     inner: self.inner.clone(),

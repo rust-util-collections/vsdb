@@ -1444,6 +1444,186 @@ where
 }
 
 #[test]
+fn point_reads_distinguish_absence_from_missing_or_invalid_rows() {
+    let mut index = VecDexL2::<u64>::new(HnswConfig {
+        dim: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    index.insert(&1, &[1.0, 0.0]).unwrap();
+    index.insert(&2, &[0.0, 1.0]).unwrap();
+
+    assert_eq!(index.try_get(&1).unwrap(), Some(vec![1.0, 0.0]));
+    let view = index.read_view();
+    assert_eq!(view.try_get(&1).unwrap(), Some(vec![1.0, 0.0]));
+    assert_eq!(view.try_get(&2).unwrap(), Some(vec![0.0, 1.0]));
+    assert_eq!(view.try_get(&9).unwrap(), None);
+    drop(view);
+    assert_eq!(index.try_get(&9).unwrap(), None);
+    assert_eq!(index.get(&9), None);
+
+    // Remove key 1's vector row but retain its live forward mapping.
+    let mapping = index.store.get(user_key(&1u64.encode_key())).unwrap();
+    let node = decode_node_id(&mapping).unwrap();
+    index.store.remove(node_key(TAG_VEC, node));
+    assert!(index.store.contains_key(user_key(&1u64.encode_key())));
+    assert!(matches!(index.try_get(&1), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        index.read_view().try_get(&1),
+        Err(VsdbError::Corrupt { .. })
+    ));
+    assert_eq!(index.try_get(&2).unwrap(), Some(vec![0.0, 1.0]));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| index.get(&1)))
+            .is_err()
+    );
+    let view = index.read_view();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.get(&1))).is_err()
+    );
+    drop(view);
+
+    // A forward mapping with an invalid width is corruption, not absence.
+    index.store.insert(user_key(&3u64.encode_key()), [0u8; 3]);
+    assert!(matches!(index.try_get(&3), Err(VsdbError::Corrupt { .. })));
+
+    // A healthy mapping whose vector row has the wrong width is corruption.
+    let mut other = VecDexL2::<u64>::new(HnswConfig {
+        dim: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    other.insert(&4, &[1.0, 1.0]).unwrap();
+    let mapping = other.store.get(user_key(&4u64.encode_key())).unwrap();
+    let node = decode_node_id(&mapping).unwrap();
+    other.store.insert(node_key(TAG_VEC, node), [0u8; 3]);
+    assert!(matches!(other.try_get(&4), Err(VsdbError::Corrupt { .. })));
+    assert!(matches!(
+        other.read_view().try_get(&4),
+        Err(VsdbError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn vector_row_size_bound_is_enforced_at_creation() {
+    let max_row = vsdb_core::MAX_WRITE_ENTRY_SIZE - crate::common::PREFIX_SIZE - 9;
+    let cfg = |dim| HnswConfig {
+        dim,
+        ..Default::default()
+    };
+
+    let fit32 = max_row / size_of::<f32>();
+    let over32 = fit32 + 1;
+    let index = VecDexL2::<u64>::new(cfg(fit32)).unwrap();
+    assert_eq!(index.config.dim, fit32);
+    assert!(index.is_empty());
+    for dim in [over32, u32::MAX as usize] {
+        assert!(matches!(
+            VecDexL2::<u64>::new(cfg(dim)),
+            Err(VsdbError::InvalidConfig { .. })
+        ));
+    }
+
+    // Every creation entry point enforces the bound and rejects before it
+    // allocates a namespace prefix or evaluates the metric's `Default`.
+    let ns = crate::Namespace::create().unwrap();
+    for dim in [over32, u32::MAX as usize] {
+        assert!(matches!(
+            VecDexL2::<u64>::new_in(&ns, cfg(dim)),
+            Err(VsdbError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            VecDexL2::<u64>::new_with_metric(L2, cfg(dim)),
+            Err(VsdbError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            VecDexL2::<u64>::new_with_metric_in(&ns, L2, cfg(dim)),
+            Err(VsdbError::InvalidConfig { .. })
+        ));
+    }
+
+    let fit64 = max_row / size_of::<f64>();
+    assert!(VecDexL2F64::<u64>::new(cfg(fit64)).is_ok());
+    assert!(matches!(
+        VecDexL2F64::<u64>::new(cfg(fit64 + 1)),
+        Err(VsdbError::InvalidConfig { .. })
+    ));
+    assert!(matches!(
+        VecDexL2F64::<u64>::new_in(&ns, cfg(fit64 + 1)),
+        Err(VsdbError::InvalidConfig { .. })
+    ));
+}
+
+#[test]
+fn frozen_vecdex_schema_record_decodes_and_reencodes() {
+    // Frozen `(SchemaHeader, MetricKind)` record for dim=3, default graph
+    // parameters and the Cosine metric. Changing any field order, width or
+    // tag breaks historical schemas even though the current writer and
+    // reader would still agree with each other.
+    const FROZEN: [u8; 18] = [
+        2, 4, 193, 252, 250, 166, 138, 140, 252, 170, 104, 3, 16, 32, 200, 1, 50, 1,
+    ];
+    let config = HnswConfig {
+        dim: 3,
+        m: 16,
+        m_max0: 32,
+        ef_construction: 200,
+        ef_search: 50,
+    };
+    assert_eq!(
+        VecDexDyn::<u32>::schema_bytes(&config, &MetricKind::Cosine).unwrap(),
+        FROZEN,
+    );
+
+    let (header, metric) = VecDexDyn::<u32>::decode_schema(&FROZEN).unwrap();
+    assert_eq!(header.version, LAYOUT_VERSION);
+    assert_eq!(header.scalar, size_of::<f32>() as u8);
+    assert_eq!(header.dim, 3);
+    assert_eq!(header.m, 16);
+    assert_eq!(header.m_max0, 32);
+    assert_eq!(header.ef_construction, 200);
+    assert_eq!(header.ef_search, 50);
+    assert_eq!(metric, MetricKind::Cosine);
+
+    let reencoded = postcard::to_allocvec(&(header, metric)).unwrap();
+    assert_eq!(
+        reencoded, FROZEN,
+        "decode and re-encode must be byte-identical"
+    );
+}
+
+#[test]
+fn historical_oversized_empty_index_restores_with_its_instance_id() {
+    let max_row = vsdb_core::MAX_WRITE_ENTRY_SIZE - crate::common::PREFIX_SIZE - 9;
+    let oversized = max_row / size_of::<f32>() + 1;
+    let mut index = VecDexL2::<u64>::new(HnswConfig {
+        dim: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    // Simulate a schema written before the creation-time row check.
+    let header = SchemaHeader {
+        version: LAYOUT_VERSION,
+        scalar: size_of::<f32>() as u8,
+        type_tag: crate::common::type_tag::<VecDexL2<u64>>(),
+        dim: oversized as u32,
+        m: 16,
+        m_max0: 32,
+        ef_construction: 200,
+        ef_search: 50,
+    };
+    let schema = postcard::to_allocvec(&(header, L2)).unwrap();
+    index.binding = rebind_schema(&mut index, &schema);
+    let id = index.save_meta().unwrap();
+    drop(index);
+
+    let restored = VecDexL2::<u64>::from_meta(id).unwrap();
+    assert_eq!(restored.instance_id(), id);
+    assert_eq!(restored.config.dim, oversized);
+    assert!(restored.is_empty());
+}
+
+#[test]
 fn invalid_configs_are_rejected() {
     let ok = HnswConfig {
         dim: 2,
@@ -1856,6 +2036,150 @@ fn dyn_wire_tags_are_frozen() {
         let restored: VecDexDyn<u32> = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(restored.metric(), metric);
     }
+}
+
+#[test]
+fn metric_kind_rejects_unknown_wire_tags() {
+    for (tag, metric) in [
+        (0u8, MetricKind::L2),
+        (1, MetricKind::Cosine),
+        (2, MetricKind::InnerProduct),
+    ] {
+        assert_eq!(postcard::to_allocvec(&metric).unwrap(), [tag]);
+        assert_eq!(postcard::from_bytes::<MetricKind>(&[tag]).unwrap(), metric);
+    }
+    for tag in [3u8, 0x7f, 0xff] {
+        assert!(
+            postcard::from_bytes::<MetricKind>(&[tag]).is_err(),
+            "unknown metric tag {tag} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn metric_kind_round_trips_through_self_describing_formats() {
+    // The serializer emits variant names, so a self-describing format must
+    // accept those same names back; only postcard uses the numeric tags.
+    for (metric, name) in [
+        (MetricKind::L2, "\"L2\""),
+        (MetricKind::Cosine, "\"Cosine\""),
+        (MetricKind::InnerProduct, "\"InnerProduct\""),
+    ] {
+        let json = serde_json::to_string(&metric).unwrap();
+        assert_eq!(json, name);
+        assert_eq!(serde_json::from_str::<MetricKind>(&json).unwrap(), metric);
+    }
+}
+
+#[test]
+fn metric_kind_decodes_identifier_only_enum_access() {
+    use serde::{
+        Deserialize,
+        de::{self, DeserializeSeed, Deserializer, EnumAccess, VariantAccess, Visitor},
+    };
+
+    // The crate's `Result` alias has one parameter; serde traits return
+    // two-parameter results.
+    type Result<T, E> = std::result::Result<T, E>;
+
+    // Non-self-describing formats may supply only a variant identifier to
+    // `EnumAccess::variant_seed` and reject `deserialize_any`. The derived
+    // enum implementation calls `deserialize_identifier`, so accepting the
+    // numeric tag must not depend on self-describing access.
+    struct IdentifierOnly(u32);
+    impl<'de> Deserializer<'de> for IdentifierOnly {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(
+            self,
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("deserialize_any unsupported"))
+        }
+        fn deserialize_identifier<V: Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_u32(self.0)
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
+            string bytes byte_buf option unit unit_struct newtype_struct seq
+            tuple tuple_struct map struct enum ignored_any
+        }
+    }
+    struct UnitVariant;
+    impl<'de> VariantAccess<'de> for UnitVariant {
+        type Error = de::value::Error;
+        fn unit_variant(self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+            self,
+            _seed: T,
+        ) -> Result<T::Value, Self::Error> {
+            Err(de::Error::custom("unexpected metric payload"))
+        }
+        fn tuple_variant<V: Visitor<'de>>(
+            self,
+            _len: usize,
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("unexpected metric payload"))
+        }
+        fn struct_variant<V: Visitor<'de>>(
+            self,
+            _fields: &'static [&'static str],
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("unexpected metric payload"))
+        }
+    }
+    struct EnumIdentifier(u32);
+    impl<'de> EnumAccess<'de> for EnumIdentifier {
+        type Error = de::value::Error;
+        type Variant = UnitVariant;
+        fn variant_seed<V: DeserializeSeed<'de>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self::Variant), Self::Error> {
+            Ok((seed.deserialize(IdentifierOnly(self.0))?, UnitVariant))
+        }
+    }
+    struct MetricKindDecoder(u32);
+    impl<'de> Deserializer<'de> for MetricKindDecoder {
+        type Error = de::value::Error;
+        fn deserialize_any<V: Visitor<'de>>(
+            self,
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("deserialize_any unsupported"))
+        }
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            _variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_enum(EnumIdentifier(self.0))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
+            string bytes byte_buf option unit unit_struct newtype_struct seq
+            tuple tuple_struct map struct identifier ignored_any
+        }
+    }
+
+    for (tag, metric) in [
+        (0, MetricKind::L2),
+        (1, MetricKind::Cosine),
+        (2, MetricKind::InnerProduct),
+    ] {
+        assert_eq!(
+            MetricKind::deserialize(MetricKindDecoder(tag)).unwrap(),
+            metric
+        );
+    }
+    assert!(MetricKind::deserialize(MetricKindDecoder(3)).is_err());
 }
 
 #[test]
@@ -4011,7 +4335,8 @@ fn restore_decodes_metric_parameters_inside_the_owning_namespace() {
         dim: 1,
         ..Default::default()
     };
-    let mut index = VecDex::<u64, ScopedCodecMetric>::new_in(&ns, config).unwrap();
+    let mut index =
+        VecDex::<u64, ScopedCodecMetric>::new_in(&ns, config.clone()).unwrap();
     index.insert(&1, &[1.0]).unwrap();
     let meta = index.save_meta().unwrap();
     let encoded = postcard::to_allocvec(&index).unwrap();
@@ -4042,11 +4367,41 @@ fn restore_decodes_metric_parameters_inside_the_owning_namespace() {
     assert_eq!(copied_clone.namespace().id(), destination_id);
     assert_eq!(copied_clone.metric().namespace, id);
 
+    // The copy is usable and saveable in the destination namespace.
+    assert_eq!(copied.try_get(&1).unwrap(), Some(vec![1.0]));
+    let copied_meta = copied.save_meta().unwrap();
+    assert_eq!(copied.read_view().try_get(&1).unwrap(), Some(vec![1.0]));
+
+    // Reopening it decodes the metric parameters in the destination
+    // namespace, where the scoped metric rejects them. The copy is
+    // therefore not restorable; a portable metric would reopen normally.
+    assert!(matches!(
+        VecDex::<u64, ScopedCodecMetric>::from_meta(copied_meta),
+        Err(VsdbError::Encoding(_))
+    ));
+    let copied_encoded = postcard::to_allocvec(&copied).unwrap();
+    assert!(
+        postcard::from_bytes::<VecDex<u64, ScopedCodecMetric>>(&copied_encoded).is_err()
+    );
+
+    // A metric that serializes every namespace copies and reopens across
+    // namespaces.
+    let mut portable = VecDexL2::<u64>::new_in(&ns, config).unwrap();
+    portable.insert(&5, &[0.5]).unwrap();
+    let portable_copy = portable.clone_in(&destination).unwrap();
+    let portable_meta = portable_copy.save_meta().unwrap();
+    drop(portable_copy);
+    let portable_restored = VecDexL2::<u64>::from_meta(portable_meta).unwrap();
+    assert_eq!(portable_restored.namespace().id(), destination_id);
+    assert_eq!(portable_restored.try_get(&5).unwrap(), Some(vec![0.5]));
+
     drop(in_scope);
     drop(copied_clone);
     drop(copied);
     drop(restored);
     drop(decoded);
+    drop(portable_restored);
+    drop(portable);
     drop(index);
     drop(destination);
     crate::Namespace::close_by_id(destination_id).unwrap();
