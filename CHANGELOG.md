@@ -65,22 +65,7 @@ with v19 and import into a fresh v20 root. See
   form and keeps verbatim `.` components and `\` separators, so equal paths
   encode identically and distinct verbatim paths stay distinct.
 
-### Changed
 
-- Both crates and the root `vsdb_core` dependency are versioned `20.0.0`.
-- `docs/upgrade.md`, `strata/docs/maps.md`, `strata/docs/vecdex.md` and the
-  compatibility policy document the compatibility boundary, the v19 export
-  and fresh-store import procedure, conflict handling before writes,
-  unrecoverable data and rollback.
-
-## [v19.0.9]
-
-Existing v19 stores open in place. No persisted bytes required migration.
-
-### Fixed
-
-- `VecDex::insert_batch` now deduplicates input keys by index without retaining encoded key copies across chunks, bounding preprocessing memory with respect to encoded key size while preserving last-occurrence semantics and preflight error ordering.
-- `SlotDex` now scans level-0 count rows starting at `[0x01]` on reopen, `clone_in`, tier growth, and tier shrink so a count key truncated to its one-byte tag is rejected with `VsdbError::Corrupt`.
 - `Makefile` `test` and `bench` recipes now raise only the soft file-descriptor limit, capped at the hard limit (an unlimited hard limit is accepted), preserve an already higher soft limit, and fail when the raise cannot be applied. The recipes share one setup definition. A non-numeric, empty, or unlimited `FD_LIMIT` override or an empty `ulimit` result now aborts instead of silently keeping the inherited limit.
 - MPT and SMT proof transport now rejects more than 2,049 nodes or 256 siblings, through both `from_bytes` and direct serde decoding. A sequence whose size hint reports an oversized count is rejected before its vector is allocated; without a usable size hint, the decoder materializes up to the limit and rejects the sequence when it detects an additional element. Valid version-1 proofs and root hashes are unchanged; proof query keys may still exceed 1,024 bytes. Absence proofs can disclose another stored value, now documented in the proofs guide.
 - `DagMapRaw::is_dead` reads metadata, child edges, local values and the owner registry edge from one committed snapshot instead of combining separate reads. A `Clearing` node is not reported as dead while the authenticated owner registry edge still links it, whichever state the owner is in.
@@ -95,10 +80,24 @@ Existing v19 stores open in place. No persisted bytes required migration.
 
 ### Changed
 
+- Both crates and the root `vsdb_core` dependency are versioned `20.0.0`.
+- `docs/upgrade.md`, `strata/docs/maps.md`, `strata/docs/vecdex.md` and the
+  compatibility policy document the compatibility boundary, the v19 export
+  and fresh-store import procedure, conflict handling before writes,
+  unrecoverable data and rollback.
 - `Mapx` fixed-array keys are documented with the serde length bound (0–32); `MapxOrd` documents its explicit order-preserving `[u8; N]` codec for any length.
 - `Clone`, `clone_in` and `Orphan::clone_in` now explain that copying an outer row copies encoded nested collection handles, so nested children remain aliases unless copied explicitly.
 - Restoration guides and the compatibility policy require distinct, stable module-qualified names for persisted schemas and document the sibling-block `type_name` collision.
-- `docs/upgrade.md` and `strata/docs/maps.md` document the open blanket serde codec limitation: affected types, possible row overwrite or unreachable data, and the proposed major-release migration. The blanket `KeyEnDe`/`ValueEnDe` implementations are unchanged pending explicit acceptance.
+
+## [v19.0.9]
+
+Existing v19 stores open in place.
+
+### Fixed
+
+- `VecDex::insert_batch` now deduplicates input keys by index without retaining encoded key copies across chunks, bounding preprocessing memory with respect to encoded key size while preserving last-occurrence semantics and preflight error ordering.
+- `SlotDex` now scans level-0 count rows starting at `[0x01]` on reopen, `clone_in`, tier growth, and tier shrink so a count key truncated to its one-byte tag is rejected with `VsdbError::Corrupt`.
+- `Makefile` `test` and `bench` recipes attempt to raise the file-descriptor limit for parallel MMDB runs on macOS and accept GNU Make 3.81 dry-run indentation in `check-make-isolation`.
 
 ## [v19.0.8]
 
