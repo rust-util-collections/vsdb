@@ -8,9 +8,8 @@
 mod durability_child;
 
 use std::{
-    env, fs, io,
-    path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus},
+    env,
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -67,8 +66,13 @@ fn acknowledgement_waits_are_bounded() {
 
     {
         let mut child = command("exit-2").spawn().unwrap();
-        let status = wait_for_exit(&mut child, Duration::from_secs(10))
-            .expect("the writer must exit within the deadline");
+        let Some(status) =
+            durability_child::wait_for_exit(&mut child, Duration::from_secs(10))
+                .expect("inspect writer")
+        else {
+            let _ = durability_child::kill_and_reap(child);
+            panic!("the writer must exit within the deadline");
+        };
         assert_eq!(status.code(), Some(2));
         assert!(!durability_child::forced_termination(status));
         let error = durability_child::kill_and_reap(child)
@@ -115,59 +119,6 @@ fn acknowledgement_waits_are_bounded() {
     );
 }
 
-/// Creates an exclusive, owner-only directory for one fixture's files.
-///
-/// The random name makes a pre-existing path collision negligible and
-/// creation fails rather than reusing it. On Unix the directory is created
-/// with mode `0700`, so another local user cannot plant a staging symlink
-/// that the writer's `fs::write` would follow.
-fn private_ack_dir(tag: &str) -> PathBuf {
-    let base = env::temp_dir();
-    loop {
-        let dir = base.join(format!(
-            "vsdb-durability-{tag}-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        match create_private_dir(&dir) {
-            Ok(()) => return dir,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => panic!("create private durability directory: {error}"),
-        }
-    }
-}
-
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(path)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir(path)
-    }
-}
-
-/// Waits for `child` to exit within `timeout`, killing and reaping it when
-/// the deadline passes so a stalled writer cannot hang the test suite.
-fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait().expect("inspect acknowledgment writer") {
-            Some(status) => return Some(status),
-            None if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-}
-
 #[test]
 fn exited_writer_is_rejected_even_with_an_acknowledgment() {
     if run_child_mode() {
@@ -179,8 +130,8 @@ fn exited_writer_is_rejected_even_with_an_acknowledgment() {
     // handoff, so the acknowledgment must not make the writer a crash
     // candidate.
     let exe = env::current_exe().unwrap();
-    let dir = private_ack_dir("ack-exit");
-    let ack = dir.join("ack");
+    let dir = tempfile::tempdir().unwrap();
+    let ack = dir.path().join("ack");
     let mut child = Command::new(&exe)
         .args(["--exact", TEST, "--nocapture"])
         .env(MODE, "ack-exit")
@@ -188,8 +139,11 @@ fn exited_writer_is_rejected_even_with_an_acknowledgment() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let Some(status) = wait_for_exit(&mut child, Duration::from_secs(10)) else {
-        let _ = fs::remove_dir_all(&dir);
+    let Some(status) =
+        durability_child::wait_for_exit(&mut child, Duration::from_secs(10))
+            .expect("inspect writer")
+    else {
+        let _ = durability_child::kill_and_reap(child);
         panic!("the acknowledgment writer did not exit within the deadline");
     };
     assert!(status.success(), "the writer must exit successfully");
@@ -201,5 +155,4 @@ fn exited_writer_is_rejected_even_with_an_acknowledgment() {
         error.status().is_some(),
         "the exited writer must still be reaped"
     );
-    let _ = fs::remove_dir_all(&dir);
 }

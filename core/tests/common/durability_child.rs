@@ -18,8 +18,7 @@ use std::{
 /// Environment variable carrying the parent-chosen acknowledgment file.
 pub const ACK_FILE_ENV: &str = "VSDB_DURABILITY_ACK_FILE";
 
-/// A failed acknowledgment wait. The child has already been killed and reaped
-/// when [`AckError::status`] returns `Some`.
+/// A failed acknowledgment wait. A status is available if the child was reaped.
 #[derive(Debug)]
 pub struct AckError {
     message: String,
@@ -41,14 +40,6 @@ impl std::fmt::Display for AckError {
             None => formatter.write_str(&self.message),
         }
     }
-}
-
-fn ack_path() -> PathBuf {
-    env::temp_dir().join(format!(
-        "vsdb-durability-ack-{}-{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ))
 }
 
 fn staging_path(path: &Path) -> PathBuf {
@@ -87,14 +78,23 @@ pub fn try_await_ack(
     mut command: Command,
     timeout: Duration,
 ) -> Result<(Child, String), AckError> {
-    let ack = ack_path();
-    remove_ack_files(&ack);
+    let directory = tempfile::Builder::new()
+        .prefix("vsdb-durability-")
+        .tempdir()
+        .map_err(|error| AckError {
+            message: format!("create private acknowledgment directory: {error}"),
+            reaped: None,
+        })?;
+    let ack = directory.path().join("ack");
     command
         .env(ACK_FILE_ENV, &ack)
         // The handoff does not use stdout. Discarding it keeps unrelated
         // child output from filling a pipe that the parent never drains.
         .stdout(Stdio::null());
-    let child = command.spawn().expect("spawn durability child");
+    let child = command.spawn().map_err(|error| AckError {
+        message: format!("spawn durability child: {error}"),
+        reaped: None,
+    })?;
     try_await_ack_of(child, ack, timeout)
 }
 
@@ -191,8 +191,7 @@ pub fn await_ack(command: Command, timeout: Duration) -> (Child, String) {
 }
 
 fn fail(child: &mut Child, ack: &Path, message: &str) -> AckError {
-    let _ = child.kill();
-    let status = child.wait().ok();
+    let status = best_effort_reap(child);
     remove_ack_files(ack);
     AckError {
         message: message.to_owned(),
@@ -234,10 +233,15 @@ pub fn kill_and_reap(mut child: Child) -> Result<ExitStatus, AckError> {
             reaped,
         });
     }
-    let status = child.wait().map_err(|error| AckError {
-        message: format!("failed to reap durability child: {error}"),
-        reaped: None,
-    })?;
+    let status = wait_for_exit(&mut child, REAP_TIMEOUT)
+        .map_err(|error| AckError {
+            message: format!("failed to reap durability child: {error}"),
+            reaped: None,
+        })?
+        .ok_or_else(|| AckError {
+            message: "timed out reaping durability child".into(),
+            reaped: None,
+        })?;
     if !forced_termination(status) {
         return Err(AckError {
             message: format!("durability child was not forcibly terminated ({status})"),
@@ -251,15 +255,23 @@ pub fn kill_and_reap(mut child: Child) -> Result<ExitStatus, AckError> {
 /// returning the status when the child exits within [`REAP_TIMEOUT`].
 fn best_effort_reap(child: &mut Child) -> Option<ExitStatus> {
     let _ = child.kill();
-    let deadline = Instant::now() + REAP_TIMEOUT;
+    wait_for_exit(child, REAP_TIMEOUT).ok().flatten()
+}
+
+pub fn wait_for_exit(
+    child: &mut Child,
+    timeout: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            _ => return None,
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
