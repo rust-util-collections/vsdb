@@ -24,7 +24,7 @@ fn missing_child(phase: &str, base: &Path) -> Output {
 /// The marker may be preceded by a libtest harness prefix (for example with
 /// `RUST_TEST_THREADS=1` and `--nocapture`), so search anywhere in the line
 /// instead of requiring the marker at column zero.
-fn missing_line<'a>(stdout: &'a str, key: &str) -> &'a str {
+fn stdout_value<'a>(stdout: &'a str, key: &str) -> &'a str {
     stdout
         .lines()
         .find_map(|line| line.find(key).map(|position| &line[position + key.len()..]))
@@ -73,9 +73,9 @@ fn missing_ceiling_does_not_reuse_live_prefix() {
     let output = missing_child("seed", &base);
     assert!(output.status.success(), "seed phase failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let prefix: u64 = missing_line(&stdout, "PREFIX=").parse().unwrap();
-    let ns: u64 = missing_line(&stdout, "NS=").parse().unwrap();
-    let shards: u64 = missing_line(&stdout, "SHARDS=").parse().unwrap();
+    let prefix: u64 = stdout_value(&stdout, "PREFIX=").parse().unwrap();
+    let ns: u64 = stdout_value(&stdout, "NS=").parse().unwrap();
+    let shards: u64 = stdout_value(&stdout, "SHARDS=").parse().unwrap();
     let root = base.join("__NAMESPACES__").join(format!("{ns:016x}"));
 
     fs::remove_file(base.join("__SYSTEM__/__prefix_ceiling__")).unwrap();
@@ -83,7 +83,7 @@ fn missing_ceiling_does_not_reuse_live_prefix() {
     let output = missing_child("reopen", &base);
     assert!(output.status.success(), "reopen phase failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let reissued: u64 = missing_line(&stdout, "PREFIX=").parse().unwrap();
+    let reissued: u64 = stdout_value(&stdout, "PREFIX=").parse().unwrap();
     assert!(
         reissued > prefix,
         "reissued {reissued} which is not above the live prefix {prefix}"
@@ -122,16 +122,6 @@ fn keyless_child(test: &str, phase: &str, base: &Path, parent_file: &Path) -> Ou
         .env(KEYLESS_PARENT, parent_file)
         .output()
         .unwrap()
-}
-
-/// Extracts the value after `key` from child stdout, tolerating a libtest
-/// harness prefix before the marker.
-fn keyless_line<'a>(stdout: &'a str, key: &str) -> &'a str {
-    stdout
-        .lines()
-        .find_map(|line| line.find(key).map(|position| &line[position + key.len()..]))
-        .unwrap_or_else(|| panic!("missing {key} in stdout: {stdout}"))
-        .trim()
 }
 
 /// An empty map whose only durable copy is a `VSMAPX02` value inside
@@ -195,20 +185,20 @@ fn missing_ceiling_does_not_reuse_handle_in_value() {
     let output = keyless_child(KEYLESS_VALUE_TEST, "seed", &base, &parent_file);
     assert!(output.status.success(), "seed phase failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let child: u64 = keyless_line(&stdout, "CHILD=").parse().unwrap();
+    let child: u64 = stdout_value(&stdout, "CHILD=").parse().unwrap();
 
     fs::remove_file(base.join("__SYSTEM__/__prefix_ceiling__")).unwrap();
 
     let output = keyless_child(KEYLESS_VALUE_TEST, "reopen", &base, &parent_file);
     assert!(output.status.success(), "reopen phase failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let fresh: u64 = keyless_line(&stdout, "FRESH=").parse().unwrap();
+    let fresh: u64 = stdout_value(&stdout, "FRESH=").parse().unwrap();
     assert!(
         fresh > child,
         "reissued {fresh}, which is not above the keyless handle {child}"
     );
-    assert_eq!(keyless_line(&stdout, "FRESH_SEES="), "fresh");
-    assert_eq!(keyless_line(&stdout, "CHILD_SEES="), "child");
+    assert_eq!(stdout_value(&stdout, "FRESH_SEES="), "fresh");
+    assert_eq!(stdout_value(&stdout, "CHILD_SEES="), "child");
 
     fs::remove_dir_all(&scratch).unwrap();
 }
@@ -265,20 +255,20 @@ fn missing_ceiling_does_not_reuse_handle_in_custom_dir() {
     let output = keyless_child(KEYLESS_CUSTOM_TEST, "seed", &base, &base);
     assert!(output.status.success(), "seed phase failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let child: u64 = keyless_line(&stdout, "CHILD=").parse().unwrap();
+    let child: u64 = stdout_value(&stdout, "CHILD=").parse().unwrap();
 
     fs::remove_file(base.join("__SYSTEM__/__prefix_ceiling__")).unwrap();
 
     let output = keyless_child(KEYLESS_CUSTOM_TEST, "reopen", &base, &base);
     assert!(output.status.success(), "reopen phase failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let fresh: u64 = keyless_line(&stdout, "FRESH=").parse().unwrap();
+    let fresh: u64 = stdout_value(&stdout, "FRESH=").parse().unwrap();
     assert!(
         fresh > child,
         "reissued {fresh}, which is not above the custom-dir handle {child}"
     );
-    assert_eq!(keyless_line(&stdout, "FRESH_SEES="), "fresh");
-    assert_eq!(keyless_line(&stdout, "CHILD_SEES="), "child");
+    assert_eq!(stdout_value(&stdout, "FRESH_SEES="), "fresh");
+    assert_eq!(stdout_value(&stdout, "CHILD_SEES="), "child");
 
     fs::remove_dir_all(&scratch).unwrap();
 }
@@ -406,7 +396,7 @@ fn near_u64_max_ceiling_does_not_wrap_or_reissue_prefixes() {
 
     let out = near_max_child("seed", &base, "");
     assert!(out.status.success(), "seed failed: {out:?}");
-    let early = keyless_line(&String::from_utf8_lossy(&out.stdout), "EARLY=").to_owned();
+    let early = stdout_value(&String::from_utf8_lossy(&out.stdout), "EARLY=").to_owned();
 
     let ceiling_path = base.join("__SYSTEM__/__prefix_ceiling__");
     fs::write(&ceiling_path, (u64::MAX - 20_000).to_le_bytes()).unwrap();
@@ -414,8 +404,8 @@ fn near_u64_max_ceiling_does_not_wrap_or_reissue_prefixes() {
     let out = near_max_child("two_windows", &base, &early);
     assert!(out.status.success(), "two_windows failed: {out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let p1: u64 = keyless_line(&stdout, "P1=").parse().unwrap();
-    let p2: u64 = keyless_line(&stdout, "P2=").parse().unwrap();
+    let p1: u64 = stdout_value(&stdout, "P1=").parse().unwrap();
+    let p2: u64 = stdout_value(&stdout, "P2=").parse().unwrap();
     let persisted =
         u64::from_le_bytes(fs::read(&ceiling_path).unwrap().try_into().unwrap());
     assert!(
@@ -495,7 +485,7 @@ fn missing_ceiling_ignores_impossible_u64_max_in_opaque_bytes() {
 
     let out = run_phase("seed", "");
     assert!(out.status.success(), "seed failed: {out:?}");
-    let map_id = keyless_line(&String::from_utf8_lossy(&out.stdout), "MAP=").to_owned();
+    let map_id = stdout_value(&String::from_utf8_lossy(&out.stdout), "MAP=").to_owned();
 
     // Remove the ceiling file so recovery scans stored values and custom/meta files.
     fs::remove_file(base.join("__SYSTEM__/__prefix_ceiling__")).unwrap();
