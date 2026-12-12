@@ -190,6 +190,11 @@ manage their own root IDs. It stores its allocator ceiling at tag `09`
 alongside each allocation batch. Both tree and VerMap handles carry a
 36-byte `VSTYPE04` frame.
 
+Both kinds of tree check the stored allocator ceiling on reopen. If any
+page or blob has a serial at or above that ceiling, opening returns
+`VsdbError::Corrupt` before the allocator can reuse the serial. A malformed
+key that sorts after the object cannot hide it from this check.
+
 For a standalone tree, persist the tree handle and every root ID the
 application needs. On reopen, pass all live roots to `rebuild_ref_counts`.
 Pass the same complete set to `gc` for a full sweep. Pages reachable only

@@ -8,7 +8,7 @@ use crate::versioned::{
         STAGE, record_id, ref_chunk_key, row,
     },
 };
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::BTreeMap;
 use vsdb_core::basic::mapx_raw::{MapxRawBatch, MapxRawReadView};
 
 /// Structural writers are serialized by the version store's alias contract.
@@ -702,15 +702,20 @@ pub(super) fn check_nodes_ceiling(
     next: u64,
     corrupt: impl Fn(u64) -> VsdbError,
 ) -> Result<()> {
+    // The exclusive ceiling can be one past the last 62-bit serial.
+    if next == LEAF {
+        return Ok(());
+    }
     for class in [0, LEAF, BLOB_LEAF, BLOB] {
+        let first = object_key(class | next);
         let max = object_key(class | !CLASS_MASK);
-        let mut cursor = nodes.try_range(..=Cow::Borrowed(max.as_slice()))?;
-        if let Some((key, _)) = cursor.try_step_prev()?
-            && let Some(id) = object_id(key)
-            && id & CLASS_MASK == class
-            && id & !CLASS_MASK >= next
-        {
-            return Err(corrupt(id));
+        // Search only the unallocated interval. A truncated key at its end
+        // must not hide a real object whose serial could be handed out again.
+        let mut cursor = nodes.try_range(first..=max)?;
+        while let Some((key, _)) = cursor.try_step_prev()? {
+            if let Some(id) = object_id(key) {
+                return Err(corrupt(id));
+            }
         }
     }
     Ok(())

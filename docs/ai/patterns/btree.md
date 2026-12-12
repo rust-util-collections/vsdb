@@ -2,7 +2,7 @@
 
 [B+ tree implementation](../../../strata/src/basic/persistent_btree)
 
-**Arch:** `#![forbid(unsafe_code)]`; `B = 16` (`MAX_KEYS = 32`); slotted `NodeView` (`0x18` leaf, `0x19` internal); 2-bit `CLASS_MASK` (`0` internal, `LEAF`, `BLOB_LEAF`, `BLOB`). `[0x10 | id_be]` stores slotted pages and `[0x12 | id_be]` stores separated `> 1024 B` blobs; standalone ceiling at `[9]` (verified with one reverse seek for each of the four classes). `pending` write buffer: public mutators flush before return; `bulk_load` and large `VerMap` builds flush intermediate chunks (`[0x06]` `STAGE` in `VerMap`) — root never escapes while referenced nodes are buffered.
+**Arch:** `#![forbid(unsafe_code)]`; `B = 16` (`MAX_KEYS = 32`); slotted `NodeView` (`0x18` leaf, `0x19` internal); 2-bit `CLASS_MASK` (`0` internal, `LEAF`, `BLOB_LEAF`, `BLOB`). `[0x10 | id_be]` stores slotted pages and `[0x12 | id_be]` stores separated `> 1024 B` blobs; standalone ceiling at `[9]` (checked by scanning the unallocated serial range in each of the four classes). `pending` write buffer: public mutators flush before return; `bulk_load` and large `VerMap` builds flush intermediate chunks (`[0x06]` `STAGE` in `VerMap`) — root never escapes while referenced nodes are buffered.
 
 ## Invariants
 

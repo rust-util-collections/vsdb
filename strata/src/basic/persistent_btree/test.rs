@@ -1346,6 +1346,35 @@ fn test_from_meta_nonexistent() {
     assert!(PersistentBTree::from_meta(u64::MAX).is_err());
 }
 
+#[test]
+fn malformed_tail_cannot_hide_a_stale_standalone_ceiling() {
+    let ns = crate::Namespace::create().unwrap();
+    let ns_id = ns.id();
+    let mut tree = PersistentBTree::new_in(&ns);
+    let root = tree.insert(EMPTY_ROOT, b"original", b"value");
+    let id = tree.save_meta().unwrap();
+    let mut batch = tree.nodes.batch();
+    batch.insert(STANDALONE_ALLOCATOR, (root & !CLASS_MASK).to_le_bytes());
+    // A truncated key sorts after the live leaf in the same class.
+    batch.insert([0x10, 0x41], []);
+    batch.commit_sync().unwrap();
+    drop(tree);
+    ns.close().unwrap();
+
+    let result = PersistentBTree::from_meta(id);
+    assert!(matches!(result, Err(VsdbError::Corrupt { .. })));
+    let mut raw = crate::common::open_raw(id).unwrap();
+    raw.insert(
+        STANDALONE_ALLOCATOR,
+        ((root & !CLASS_MASK) + 1).to_le_bytes(),
+    );
+    let restored = PersistentBTree::from_meta(id).unwrap();
+    assert_eq!(restored.get(root, b"original").unwrap(), b"value");
+    drop((restored, raw));
+    crate::Namespace::close_by_id(ns_id).unwrap();
+    crate::Namespace::destroy(ns_id).unwrap();
+}
+
 /// Restore from meta, insert more data, verify old roots still work.
 #[test]
 fn test_meta_restore_then_mutate() {

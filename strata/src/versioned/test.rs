@@ -4903,6 +4903,32 @@ fn snapshot_lease_drop_can_race_recount_and_settle() {
 }
 
 #[test]
+fn malformed_tail_cannot_hide_a_stale_versioned_ceiling() {
+    use crate::basic::persistent_btree::{BLOB, BLOB_LEAF, LEAF, object_key};
+
+    for class in [0, LEAF, BLOB_LEAF, BLOB] {
+        let mut map = VerMap::<u32, u32>::new();
+        let id = map.save_meta().unwrap();
+        let next = Header::get(&map.tree.nodes).unwrap().next_id;
+        let object = object_key(class | next);
+        let truncated = &object_key(class | (1 << 56))[..2];
+        let mut batch = map.tree.nodes.batch();
+        batch.insert(object, b"unaccounted");
+        batch.insert(truncated, []);
+        batch.commit_sync().unwrap();
+        drop(map);
+
+        assert!(matches!(
+            VerMap::<u32, u32>::from_meta(id),
+            Err(VsdbError::Corrupt { .. })
+        ));
+        let raw = crate::common::open_raw(id).unwrap();
+        assert_eq!(raw.get(object).unwrap(), b"unaccounted");
+        assert_eq!(Header::get(&raw).unwrap().next_id, next);
+    }
+}
+
+#[test]
 fn restore_rejects_stale_allocator_ceiling() {
     for field in [0, 1, 2] {
         let mut m = VerMap::<u32, u32>::new();
