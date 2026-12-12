@@ -284,7 +284,9 @@ test ! -e "$SCRATCH"/fresh || exit 1
 
 # Explicit conflict resolution, then verification.
 "$V20" import        "$SCRATCH"/records/export.json "$SCRATCH"/fresh --resolve-last
+cp -a "$SCRATCH"/fresh "$SCRATCH"/before-verification
 "$V20" verify-import "$SCRATCH"/records/export.json "$SCRATCH"/fresh
+diff -qr "$SCRATCH"/before-verification "$SCRATCH"/fresh
 ```
 
 The export record includes the source commit and branch IDs, the vector
@@ -298,15 +300,20 @@ a reserved scratch branch (never the exported branch name) so the imported
 commit and branch differ from their source IDs while the imported commit keeps
 the source parent list, then removes that branch so the inventory matches. It
 rewrites the persisted application references through those mappings, and it
-replays the pending edits on main. `verify-import` reopens the destination and
-compares the branch inventory, resolved path payloads, DAG inherited values
-and masks (including inserting a masked key into the parent), the retained
+replays the pending edits on main. `verify-import` reopens the destination
+read-only and compares the branch inventory, resolved path payloads, DAG
+inherited values and both nodes' full local override and mask rows, the retained
 commit, the main-branch view including its pending edit, and the pending
 feature view through the rewritten references, plus vector counts, entries,
 metric, settings and the metric-sensitive nearest neighbor. The harness
 exercises the built-in
 `MetricKind` metrics; a custom metric type must carry its own explicit
 parameter record through the application's export format.
+
+The directory comparison should produce no output. The separate
+[`dagmap_child_override_and_deletion_mask_survive_reopen` test](../codec_compatibility_test.rs)
+inserts a masked key into a disposable parent after reopening to exercise
+the effect of a future write.
 
 The destination must be an absent fresh root; `import` refuses an existing path.
 The import result and head ID mapping are published inside that root as

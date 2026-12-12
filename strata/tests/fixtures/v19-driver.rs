@@ -1104,7 +1104,6 @@ fn live_ef_search(id: InstanceId) -> Result<usize, Box<dyn Error>> {
     Ok(usize::try_from(ef).map_err(|_| "VecDex ef_search out of range")?)
 }
 
-#[cfg(not(feature = "v20"))]
 fn decode_raw_rows(
     id: InstanceId,
 ) -> Result<(Vec<(u64, u32)>, Vec<u64>), Box<dyn Error>> {
@@ -1723,7 +1722,7 @@ fn verify_import(
 ) -> Result<(), Box<dyn Error>> {
     let doc: ExportDoc = read_json(export_path)?;
     let result: ImportResult = read_json(&import_result_path(fresh_base))?;
-    config_writable(fresh_base)?;
+    config_read_only(fresh_base)?;
 
     let grouped = group_paths(&doc.paths);
     let path_map = Mapx::<CanonicalPath, String>::from_meta(result.path_map)?;
@@ -1736,7 +1735,7 @@ fn verify_import(
         );
     }
 
-    let mut root = DagMap::<u64, u32>::from_meta(result.root)?;
+    let root = DagMap::<u64, u32>::from_meta(result.root)?;
     let child = DagMap::<u64, u32>::from_meta(result.child)?;
     let root_export = doc
         .dag_nodes
@@ -1748,6 +1747,14 @@ fn verify_import(
         .iter()
         .find(|node| node.role == "child")
         .ok_or("export has no dag child")?;
+    // An absent value alone cannot distinguish a deletion mask from a
+    // missing row. Compare local rows without writing a probe to the parent.
+    for (id, node) in [(result.root, root_export), (result.child, child_export)] {
+        let (mut overrides, mut masks) = (node.overrides.clone(), node.masks.clone());
+        overrides.sort_unstable();
+        masks.sort_unstable();
+        assert_eq!(decode_raw_rows(id)?, (overrides, masks), "DAG local rows differ");
+    }
     for (key, value) in &root_export.overrides {
         assert_eq!(root.get(key), Some(*value));
     }
@@ -1760,10 +1767,6 @@ fn verify_import(
     for key in &child_export.masks {
         assert_eq!(child.get(key), None);
     }
-    // Inserting a masked key into the parent must stay hidden at the child.
-    root.insert(&7, &70);
-    assert_eq!(root.get(&7), Some(70));
-    assert_eq!(child.get(&7), None);
 
     let versioned = VerMap::<u64, u32>::from_meta(result.versioned)?;
     // The reopened branch inventory must equal the exported one; in
