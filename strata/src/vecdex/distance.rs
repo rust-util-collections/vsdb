@@ -48,85 +48,50 @@ pub trait Scalar:
     fn total_cmp(&self, other: &Self) -> Ordering;
 }
 
-impl Scalar for f32 {
-    fn encode_slice(vector: &[Self]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(size_of_val(vector));
-        for value in vector {
-            bytes.extend_from_slice(&value.to_le_bytes());
+macro_rules! impl_scalar {
+    ($($t:ident),+) => {$(
+        impl Scalar for $t {
+            fn encode_slice(vector: &[Self]) -> Vec<u8> {
+                let mut bytes = Vec::with_capacity(size_of_val(vector));
+                for value in vector {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                bytes
+            }
+            fn decode_into(bytes: &[u8], vector: &mut Vec<Self>) {
+                let (chunks, tail) = bytes.as_chunks::<{ size_of::<$t>() }>();
+                assert!(tail.is_empty(), "VecDex: corrupt vector width");
+                vector.clear();
+                vector.extend(chunks.iter().map(|chunk| Self::from_le_bytes(*chunk)));
+            }
+            #[inline]
+            fn is_finite(self) -> bool {
+                $t::is_finite(self)
+            }
+            #[inline]
+            fn sqrt(self) -> Self {
+                $t::sqrt(self)
+            }
+            #[inline]
+            fn epsilon() -> Self {
+                $t::EPSILON
+            }
+            #[inline]
+            fn one() -> Self {
+                1.0
+            }
+            #[inline]
+            fn zero() -> Self {
+                0.0
+            }
+            #[inline]
+            fn total_cmp(&self, other: &Self) -> Ordering {
+                $t::total_cmp(self, other)
+            }
         }
-        bytes
-    }
-    fn decode_into(bytes: &[u8], vector: &mut Vec<Self>) {
-        let (chunks, tail) = bytes.as_chunks::<4>();
-        assert!(tail.is_empty(), "VecDex: corrupt vector width");
-        vector.clear();
-        vector.extend(chunks.iter().map(|chunk| Self::from_le_bytes(*chunk)));
-    }
-    #[inline]
-    fn is_finite(self) -> bool {
-        f32::is_finite(self)
-    }
-    #[inline]
-    fn sqrt(self) -> Self {
-        f32::sqrt(self)
-    }
-    #[inline]
-    fn epsilon() -> Self {
-        f32::EPSILON
-    }
-    #[inline]
-    fn one() -> Self {
-        1.0
-    }
-    #[inline]
-    fn zero() -> Self {
-        0.0
-    }
-    #[inline]
-    fn total_cmp(&self, other: &Self) -> Ordering {
-        f32::total_cmp(self, other)
-    }
+    )+};
 }
-
-impl Scalar for f64 {
-    fn encode_slice(vector: &[Self]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(size_of_val(vector));
-        for value in vector {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        bytes
-    }
-    fn decode_into(bytes: &[u8], vector: &mut Vec<Self>) {
-        let (chunks, tail) = bytes.as_chunks::<8>();
-        assert!(tail.is_empty(), "VecDex: corrupt vector width");
-        vector.clear();
-        vector.extend(chunks.iter().map(|chunk| Self::from_le_bytes(*chunk)));
-    }
-    #[inline]
-    fn is_finite(self) -> bool {
-        f64::is_finite(self)
-    }
-    #[inline]
-    fn sqrt(self) -> Self {
-        f64::sqrt(self)
-    }
-    #[inline]
-    fn epsilon() -> Self {
-        f64::EPSILON
-    }
-    #[inline]
-    fn one() -> Self {
-        1.0
-    }
-    #[inline]
-    fn zero() -> Self {
-        0.0
-    }
-    #[inline]
-    fn total_cmp(&self, other: &Self) -> Ordering {
-        f64::total_cmp(self, other)
-    }
-}
+impl_scalar!(f32, f64);
 
 /// Trait for computing distance between two vectors.
 ///
