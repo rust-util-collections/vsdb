@@ -6,6 +6,20 @@ Compiler requirements below are historical release notes. Current development
 uses the host's installed Rust toolchain, without a declared compatible version
 range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain).
 
+## [v20.0.2]
+
+Existing v20 stores open in place.
+
+### Changed
+
+- Consolidated `vsdb_core` read-only preflight checks and `vsdb` corruption
+  error construction, routed built-in scalar and handle codecs through
+  `impl_canonical_key!` and `impl_lossless_value!`, removed duplicate test-only
+  `StagedRows` overlay readers, shared `PersistentBTree` reference-state and
+  `DagMapRawKey` wrapper initialization, unified `f32`/`f64` `Scalar`
+  implementations, and deduplicated shared `scratch.rs` and child-output test
+  helpers.
+
 ## [v20.0.1]
 
 ### Fixed
