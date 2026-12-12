@@ -69,33 +69,12 @@ fn submit_publication(submit: impl FnOnce() -> Result<()>) -> Result<()> {
 
 impl PersistentBTree {
     pub(crate) fn version_store(nodes: MapxRaw, next_id: u64) -> Self {
-        let runtime = tree_runtime(
-            nodes.instance_id(),
-            next_id,
-            nodes.namespace().mem_budget_bytes(),
-            RefState {
-                counts: HashMap::new(),
-                edges: HashMap::new(),
-                zombies: HashSet::new(),
-                pins: HashMap::new(),
-                heads: HashMap::new(),
-                tip_cache: TipCache::default(),
-                deferred: Some(Vec::new()),
-                ready: true,
-                poisoned: false,
-                sweep_pending: false,
-                epoch: 0,
-                ambiguous_staged: Vec::new(),
-            },
-        );
-        Self {
-            nodes,
-            runtime,
-            pending: HashMap::new(),
-            pending_bytes: 0,
-            stage: Some(Vec::new()),
-            staged_start: None,
-        }
+        let refs = RefState {
+            deferred: Some(Vec::new()),
+            ready: true,
+            ..RefState::default()
+        };
+        Self::from_nodes(nodes, next_id, refs, Some(Vec::new()))
     }
 
     pub(crate) fn begin_staged_build(&mut self) {
@@ -379,28 +358,8 @@ impl PersistentBTree {
 impl PersistentBTree {
     pub(crate) fn ref_checkpoint(&self, generation: u64) -> Result<Vec<u8>> {
         use sha3::{Digest, Keccak256};
-        let refs = self.runtime.refs.lock();
-        let mut state = RefState {
-            counts: refs.counts.clone(),
-            edges: refs.edges.clone(),
-            zombies: HashSet::new(),
-            ready: true,
-            poisoned: false,
-            sweep_pending: false,
-            epoch: 0,
-            ambiguous_staged: Vec::new(),
-            pins: HashMap::new(),
-            heads: HashMap::new(),
-            tip_cache: TipCache::default(),
-            deferred: None,
-        };
         // Pin-only roots must not become durable owners.
-        for (&root, &pins) in &refs.pins {
-            for _ in 0..pins {
-                state.release(root);
-            }
-        }
-        drop(refs);
+        let mut state = self.runtime.refs.lock().without_pins(true, false);
         let mut raw = Vec::with_capacity(32 + 16 + state.counts.len() * 16);
         raw.extend_from_slice(&generation.to_le_bytes());
         raw.extend_from_slice(&self.instance_id().map_id.to_le_bytes());

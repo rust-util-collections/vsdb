@@ -335,7 +335,7 @@ impl TipCache {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct RefState {
     counts: HashMap<NodeId, u32>,
     edges: HashMap<NodeId, Box<[NodeId]>>,
@@ -360,6 +360,24 @@ pub(crate) struct RefState {
 }
 
 impl RefState {
+    /// Copies the reference graph without this pool's reader leases,
+    /// cascading pin-only roots so their unshared children drop out too.
+    fn without_pins(&self, ready: bool, poisoned: bool) -> Self {
+        let mut state = Self {
+            counts: self.counts.clone(),
+            edges: self.edges.clone(),
+            ready,
+            poisoned,
+            ..Self::default()
+        };
+        for (&root, &pins) in &self.pins {
+            for _ in 0..pins {
+                state.release(root);
+            }
+        }
+        state
+    }
+
     fn install(&mut self, expanded: HashMap<NodeId, NodeRef>) {
         self.counts.clear();
         self.edges.clear();
@@ -1031,33 +1049,30 @@ impl PersistentBTree {
             return Err(invalid());
         }
         persist::check_nodes_ceiling(&nodes, next_id, |_| invalid())?;
+        Ok(Self::from_nodes(nodes, next_id, RefState::default(), None))
+    }
+
+    /// Attaches `nodes` to its shared runtime with an empty write buffer.
+    fn from_nodes(
+        nodes: MapxRaw,
+        next_id: NodeId,
+        refs: RefState,
+        stage: Option<Vec<NodeId>>,
+    ) -> Self {
         let runtime = tree_runtime(
             nodes.instance_id(),
             next_id,
             nodes.namespace().mem_budget_bytes(),
-            RefState {
-                counts: HashMap::new(),
-                edges: HashMap::new(),
-                zombies: HashSet::new(),
-                pins: HashMap::new(),
-                heads: HashMap::new(),
-                tip_cache: TipCache::default(),
-                deferred: None,
-                ready: false,
-                poisoned: false,
-                sweep_pending: false,
-                epoch: 0,
-                ambiguous_staged: Vec::new(),
-            },
+            refs,
         );
-        Ok(Self {
+        Self {
             nodes,
             runtime,
             pending: HashMap::new(),
             pending_bytes: 0,
-            stage: None,
+            stage,
             staged_start: None,
-        })
+        }
     }
 
     /// Returns the unique instance ID of this `PersistentBTree`.
@@ -1108,33 +1123,11 @@ impl PersistentBTree {
         batch
             .commit_sync()
             .expect("failed to create standalone B+ tree");
-        let runtime = tree_runtime(
-            nodes.instance_id(),
-            1,
-            nodes.namespace().mem_budget_bytes(),
-            RefState {
-                counts: HashMap::new(),
-                edges: HashMap::new(),
-                zombies: HashSet::new(),
-                ready: true,
-                poisoned: false,
-                sweep_pending: false,
-                epoch: 0,
-                ambiguous_staged: Vec::new(),
-                pins: HashMap::new(),
-                heads: HashMap::new(),
-                tip_cache: TipCache::default(),
-                deferred: None,
-            },
-        );
-        Self {
-            nodes,
-            runtime,
-            pending: HashMap::new(),
-            pending_bytes: 0,
-            stage: None,
-            staged_start: None,
-        }
+        let refs = RefState {
+            ready: true,
+            ..RefState::default()
+        };
+        Self::from_nodes(nodes, 1, refs, None)
     }
 
     #[cfg(test)]
@@ -2154,29 +2147,9 @@ impl PersistentBTree {
         );
         let mut nodes = self.nodes.clone_in(ns)?;
         let state = {
+            // Reader leases belong to the original pool.
             let refs = self.runtime.refs.lock();
-            let mut state = RefState {
-                counts: refs.counts.clone(),
-                edges: refs.edges.clone(),
-                zombies: HashSet::new(),
-                ready: refs.ready,
-                poisoned: refs.poisoned,
-                sweep_pending: false,
-                epoch: 0,
-                ambiguous_staged: Vec::new(),
-                pins: HashMap::new(),
-                heads: HashMap::new(),
-                tip_cache: TipCache::default(),
-                deferred: None,
-            };
-            // Reader leases belong to the original pool; cascade any pin-only
-            // roots so their unshared children also drop out of `state.counts`.
-            for (&root, &pins) in &refs.pins {
-                for _ in 0..pins {
-                    state.release(root);
-                }
-            }
-            state
+            refs.without_pins(refs.ready, refs.poisoned)
         };
         if self.stage.is_none()
             && state.ready
@@ -2206,20 +2179,8 @@ impl PersistentBTree {
                 }
             }
         }
-        let runtime = tree_runtime(
-            nodes.instance_id(),
-            self.runtime.next_id.load(Ordering::Acquire),
-            nodes.namespace().mem_budget_bytes(),
-            state,
-        );
-        Ok(Self {
-            nodes,
-            runtime,
-            pending: HashMap::new(),
-            pending_bytes: 0,
-            stage: None,
-            staged_start: None,
-        })
+        let next_id = self.runtime.next_id.load(Ordering::Acquire);
+        Ok(Self::from_nodes(nodes, next_id, state, None))
     }
 }
 
