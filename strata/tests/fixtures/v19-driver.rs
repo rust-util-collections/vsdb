@@ -1139,7 +1139,6 @@ fn decode_raw_rows(
 
 /// Reads a DagMap node's registered child map IDs from its prefix-1 edge
 /// rows (`[1, edge-big-endian] -> child map_id little-endian`).
-#[cfg(not(feature = "v20"))]
 fn decode_raw_edges(id: InstanceId) -> Result<Vec<u64>, Box<dyn Error>> {
     let raw = raw_at(id)?;
     let mut children = Vec::new();
@@ -1157,6 +1156,28 @@ fn decode_raw_edges(id: InstanceId) -> Result<Vec<u64>, Box<dyn Error>> {
         children.push(u64::from_le_bytes(value));
     }
     Ok(children)
+}
+
+fn check_dag_link(
+    root: &DagMap<u64, u32>,
+    child: &DagMap<u64, u32>,
+) -> Result<(), Box<dyn Error>> {
+    if decode_raw_edges(root.instance_id())? != [child.instance_id().map_id]
+        || !decode_raw_edges(child.instance_id())?.is_empty()
+        || root.child_id(child).is_none()
+    {
+        return Err("the rehearsal requires one root with one direct, childless child".into());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "v20")]
+fn dag_pair(nodes: &[DagNodeExport]) -> Result<(&DagNodeExport, &DagNodeExport), Box<dyn Error>> {
+    match nodes {
+        [root, child] if root.role == "root" && child.role == "child" => Ok((root, child)),
+        [child, root] if root.role == "root" && child.role == "child" => Ok((root, child)),
+        _ => Err("the rehearsal requires exactly one DAG root and one child".into()),
+    }
 }
 
 fn decode_raw_rows_with_masks(id: InstanceId) -> Result<Vec<(u64, Option<u32>)>, Box<dyn Error>> {
@@ -1204,17 +1225,9 @@ fn export_store(
     config_read_only(base)?;
     let settings: SeedSettings = read_json(settings_path)?;
 
-    // Validate the persisted root/child edge instead of trusting the IDs in
-    // the settings record. A root paired with another DAG's child would
-    // otherwise export a relationship that does not exist in v19.
-    let root_edges = decode_raw_edges(settings.root)?;
-    if !root_edges.contains(&settings.child.map_id) {
-        return Err(format!(
-            "exported child {:#x} is not a registered child of root {:#x}",
-            settings.child.map_id, settings.root.map_id
-        )
-        .into());
-    }
+    let root = DagMap::<u64, u32>::from_meta(settings.root)?;
+    let child = DagMap::<u64, u32>::from_meta(settings.child)?;
+    check_dag_link(&root, &child)?;
 
     let path_map = Mapx::<PathBuf, String>::from_meta(settings.path_map)?;
     let mut paths: Vec<PathRow> = path_map
@@ -1231,9 +1244,8 @@ fn export_store(
     // as a local deletion mask.
     let (root_overrides, root_masks) = decode_raw_rows(settings.root)?;
     let (child_overrides, child_masks) = decode_raw_rows(settings.child)?;
-    let child = DagMap::<u64, u32>::from_meta(settings.child)?;
     let mut inherited = Vec::new();
-    for key in [5u64] {
+    for &(key, _) in &root_overrides {
         if child_overrides.iter().any(|(local, _)| *local == key)
             || child_masks.contains(&key)
         {
@@ -1448,16 +1460,7 @@ fn import_stage(
 
     // Preflight the remaining records before opening the destination, so a
     // malformed export cannot leave a half-written store behind.
-    let root_export = doc
-        .dag_nodes
-        .iter()
-        .find(|node| node.role == "root")
-        .ok_or("export has no dag root")?;
-    let child_export = doc
-        .dag_nodes
-        .iter()
-        .find(|node| node.role == "child")
-        .ok_or("export has no dag child")?;
+    let (root_export, child_export) = dag_pair(&doc.dag_nodes)?;
     let mut vec_plans = Vec::with_capacity(doc.vecdex.len());
     for export in &doc.vecdex {
         let config = HnswConfig {
@@ -1737,16 +1740,8 @@ fn verify_import(
 
     let root = DagMap::<u64, u32>::from_meta(result.root)?;
     let child = DagMap::<u64, u32>::from_meta(result.child)?;
-    let root_export = doc
-        .dag_nodes
-        .iter()
-        .find(|node| node.role == "root")
-        .ok_or("export has no dag root")?;
-    let child_export = doc
-        .dag_nodes
-        .iter()
-        .find(|node| node.role == "child")
-        .ok_or("export has no dag child")?;
+    check_dag_link(&root, &child)?;
+    let (root_export, child_export) = dag_pair(&doc.dag_nodes)?;
     // An absent value alone cannot distinguish a deletion mask from a
     // missing row. Compare local rows without writing a probe to the parent.
     for (id, node) in [(result.root, root_export), (result.child, child_export)] {

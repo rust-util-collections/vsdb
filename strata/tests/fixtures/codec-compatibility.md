@@ -259,7 +259,8 @@ recorded output of the v19 writer.
 `seed-export` populates a v19 store with two path spellings, a DAG root with a
 parent row plus a child override and deletion mask, a retained commit with a
 pending edit on main and a diverging pending branch edit, and a populated plus
-an empty vector index. The exporter validates the persisted root/child edge,
+an empty vector index. The exporter checks the persisted edge and the
+child's owner, rejects additional children or grandchildren,
 exports every branch name, and records the pending edits on both main and the
 feature branch.
 `export` reads those collections back by public v19 operations:
@@ -287,6 +288,23 @@ test ! -e "$SCRATCH"/fresh || exit 1
 cp -a "$SCRATCH"/fresh "$SCRATCH"/before-verification
 "$V20" verify-import "$SCRATCH"/records/export.json "$SCRATCH"/fresh
 diff -qr "$SCRATCH"/before-verification "$SCRATCH"/fresh
+```
+
+The rehearsal represents one root and one child. An extra node must stop
+the import before publication, even when path collisions are resolved.
+
+```sh
+python3 - "$SCRATCH/records/export.json" "$SCRATCH/extra-child.json" <<'PY'
+import json, pathlib, sys
+doc = json.loads(pathlib.Path(sys.argv[1]).read_text())
+doc["dag_nodes"].append(dict(doc["dag_nodes"][1], overrides=[[21, 55]]))
+pathlib.Path(sys.argv[2]).write_text(json.dumps(doc))
+PY
+if "$V20" import "$SCRATCH/extra-child.json" "$SCRATCH/incomplete" --resolve-last; then
+  echo "unexpected import of an extra child" >&2
+  exit 1
+fi
+test ! -e "$SCRATCH/incomplete" || exit 1
 ```
 
 The export record includes the source commit and branch IDs, the vector
