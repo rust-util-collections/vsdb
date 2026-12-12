@@ -6,6 +6,28 @@ Compiler requirements below are historical release notes. Current development
 uses the host's installed Rust toolchain, without a declared compatible version
 range or minimum compiler; see [the toolchain policy](docs/ai/compatibility-policy.md#rust-toolchain).
 
+## [v20.0.1]
+
+### Fixed
+
+- `PersistentBTree` and `VerMap` now reject a stale allocator ceiling even
+  when a malformed key sorts after the highest page or blob. Reopening a
+  valid v20 store requires no migration.
+- The [v19 migration rehearsal](strata/tests/fixtures/codec-compatibility.md)
+  checks command arguments and complete handle frames, rejects unsupported
+  DAG and branch layouts, and verifies both branches' pending edits. It
+  reopens the staged store read-only before publication. Repeating
+  verification preserves the imported parent values and deletion masks.
+- The prefix allocator test now checks the persisted ceiling against an
+  earlier in-memory observation. Durability tests isolate acknowledgment
+  files and bound cleanup waits after a failed handoff.
+
+### Changed
+
+- Updated key codec examples and serialization failure tests for the v20
+  opt-in macros. The [upgrade guide](docs/upgrade.md#upgrade-from-v19-to-v20)
+  links to the fixture comparison and replay steps.
+
 ## [v20.0.0]
 
 This is a major release. v20 hard-rejects saved metadata and serialized
@@ -72,7 +94,7 @@ with v19 and import into a fresh v20 root. See
 - `VecDex` creation now rejects dimensions whose encoded vector row exceeds `MAX_WRITE_ENTRY_SIZE` with checked arithmetic, while restoration still accepts historical empty indexes with their original `InstanceId`. `try_get` distinguishes an absent key (`Ok(None)`) from a live mapping whose vector row is missing or invalid (`VsdbError::Corrupt`); `get` documents its panic. Cross-namespace copies of namespace-scoped custom metrics are documented as unrestorable and now covered by tests.
 - Read-only `VerMap::verify_and_gc` reports `removed_commits == 0` because it publishes no deletions; writable recovery still reports and publishes real removals.
 - `ensure_root_adoptable` preserves directory-iteration failures as `VsdbError::Io` with the OS source. The unset-`HOME` and unset-`VSDB_BASE_DIR` fallback now exclusively creates a unique owner-only directory under the temporary directory instead of reusing a PID-named path, declining to follow an existing file, directory or symlink.
-- Infallible map, DAG, orphan and codec entry points (`encode_key`, `with_encoded_key`, `encode_value`, live and snapshot reads) document their serialization panics, and `ValueGuard` documents that its drop panics on write-back failure while `commit` returns the error. Added focused tests with deliberately failing serde serializers that exercise the blanket codecs.
+- Infallible map, DAG, orphan and codec entry points (`encode_key`, `with_encoded_key`, `encode_value`, live and snapshot reads) document their serialization panics, and `ValueGuard` documents that its drop panics on write-back failure while `commit` returns the error. Added focused tests with deliberately failing serde serializers that exercise the opt-in codecs.
 - Persisted `DagMap` `State`, `NsLifecycleState` and `MetricKind` now use explicit wire tags that fix their existing postcard tag assignments in place and reject unknown tags. `MetricKind` also accepts the variant names it serializes, so self-describing formats such as JSON round-trip their variant names, and decodes numeric tags through the identifier access that non-self-describing formats supply.
 - Fixed the redundant explicit intra-doc link that failed the private-items rustdoc build; the private-items documentation gate now passes with warnings denied.
 - `vsdb_core` and `vsdb` crate archives now include the MIT `LICENSE`; CI uses the installed toolchain without `rustup component add`.
