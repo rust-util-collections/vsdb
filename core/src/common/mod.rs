@@ -11,7 +11,7 @@ pub use range::RawRangeBounds;
 pub mod namespace;
 mod universe;
 
-use error::{Result, VsdbError};
+use error::{Result, VsdbError, check_writable};
 pub use namespace::{DEFAULT_NS_ID, InstanceId, Namespace, NamespaceOpts, NsId, NsInfo};
 use parking_lot::Mutex;
 use std::{
@@ -103,11 +103,7 @@ static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// before touching the filesystem.
 #[doc(hidden)]
 pub fn create_dir_all_durable(path: &Path) -> Result<()> {
-    if vsdb_is_read_only() {
-        return Err(VsdbError::ReadOnly {
-            operation: "directory creation",
-        });
-    }
+    check_writable(vsdb_is_read_only(), "directory creation")?;
     fn normalize_dir(p: &Path) -> &Path {
         if p.as_os_str().is_empty() {
             Path::new(".")
@@ -194,11 +190,7 @@ pub fn atomic_write_file_with(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> Result<()>,
 ) -> Result<()> {
-    if vsdb_is_read_only() {
-        return Err(VsdbError::ReadOnly {
-            operation: "atomic file write",
-        });
-    }
+    check_writable(vsdb_is_read_only(), "atomic file write")?;
     let (tmp, mut f) = loop {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(format!(

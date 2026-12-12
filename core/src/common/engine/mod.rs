@@ -20,7 +20,7 @@ type DbIter = self::mmdb::MmdbIter;
 
 use crate::common::{
     Pre, PreBytes, RawKey, RawRangeBounds, RawValue,
-    error::{Result, VsdbError},
+    error::{Result, VsdbError, check_writable},
     namespace::Namespace,
 };
 use parking_lot::Mutex;
@@ -598,11 +598,7 @@ impl Mapx {
     /// invisible garbage (the same residue a mid-`clone()` panic
     /// leaves).
     pub(crate) fn clone_in(&self, ns: &Namespace) -> Result<Self> {
-        if ns.is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "collection clone",
-            });
-        }
+        check_writable(ns.is_read_only(), "collection clone")?;
         self.copy_into(Self::new_in(ns))
     }
 
@@ -610,11 +606,7 @@ impl Mapx {
     /// [`new_colocated`](Self::new_colocated)); same chunking and error
     /// cleanup as [`clone_in`](Self::clone_in).
     pub(crate) fn clone_colocated(&self, anchor: &Self) -> Result<Self> {
-        if anchor.ns.is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "collection clone",
-            });
-        }
+        check_writable(anchor.ns.is_read_only(), "collection clone")?;
         self.copy_into(anchor.try_new_colocated()?)
     }
 

@@ -4,7 +4,7 @@ use crate::common::{
     ColocatedEdits, MMDB_SHARD_LEVELS, PREFIX_ALLOC_START, PREFIX_SIZE, Pre, PreBytes,
     RawKey, RawRangeBounds, RawValue, atomic_write_file, configured_mem_budget_mb,
     create_dir_all_durable,
-    error::{Result, VsdbError, corrupt, from_mmdb_err},
+    error::{Result, VsdbError, check_writable, corrupt, from_mmdb_err},
     vsdb_freeze_base_dir, vsdb_is_read_only, vsdb_try_get_base_dir,
 };
 use mmdb::{
@@ -323,11 +323,7 @@ impl MmDB {
     /// typed layer keeps calling through its engine handle.
     #[inline(always)]
     pub(crate) fn alloc_prefix(&self) -> Result<Pre> {
-        if self.read_only {
-            return Err(VsdbError::ReadOnly {
-                operation: "prefix allocation",
-            });
-        }
+        check_writable(self.read_only, "prefix allocation")?;
         alloc_prefix()
     }
 
@@ -1548,11 +1544,7 @@ impl MmdbBatch<'_> {
 
     fn commit_with_options(self, options: WriteOptions) -> Result<()> {
         let batch = self.inner;
-        if self.engine.read_only {
-            return Err(crate::common::error::VsdbError::ReadOnly {
-                operation: "batch commit",
-            });
-        }
+        check_writable(self.engine.read_only, "batch commit")?;
         if let Some(err) = self.prefix_err {
             return Err(err);
         }

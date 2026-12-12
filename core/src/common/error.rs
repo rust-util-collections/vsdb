@@ -178,3 +178,12 @@ pub(crate) fn corrupt(detail: impl Into<String>) -> VsdbError {
         detail: detail.into(),
     }
 }
+
+/// Rejects `operation` with [`VsdbError::ReadOnly`] when `read_only` is set.
+pub(crate) fn check_writable(read_only: bool, operation: &'static str) -> Result<()> {
+    if read_only {
+        Err(VsdbError::ReadOnly { operation })
+    } else {
+        Ok(())
+    }
+}

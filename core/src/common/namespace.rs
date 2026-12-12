@@ -30,7 +30,7 @@ mod destroy;
 use crate::common::{
     atomic_write_file,
     engine::{Engine, EngineSizing},
-    error::{Result, VsdbError, corrupt},
+    error::{Result, VsdbError, check_writable, corrupt},
     vsdb_freeze_base_dir, vsdb_is_read_only, vsdb_try_get_base_dir,
 };
 use parking_lot::Mutex;
@@ -431,11 +431,7 @@ fn read_pending_creates(base: &Path) -> Result<Vec<PendingCreate>> {
 }
 
 fn save_pending_creates(base: &Path, entries: &[PendingCreate]) -> Result<()> {
-    if vsdb_is_read_only() {
-        return Err(VsdbError::ReadOnly {
-            operation: "pending namespace creation write",
-        });
-    }
+    check_writable(vsdb_is_read_only(), "pending namespace creation write")?;
     let mut bytes = PENDING_CREATE_MAGIC.to_vec();
     postcard::to_io(entries, &mut bytes)?;
     REGISTRY_DIR_UNSYNCED.store(true, Ordering::Release);
@@ -992,11 +988,7 @@ fn reclaim_unregistered_owned_root(
     root: &Path,
     reg: &RegistryFile,
 ) -> Result<()> {
-    if vsdb_is_read_only() {
-        return Err(VsdbError::ReadOnly {
-            operation: "namespace creation",
-        });
-    }
+    check_writable(vsdb_is_read_only(), "namespace creation")?;
     let universe_id = super::universe::active()?.id;
     let is_unregistered_burnt = |id: NsId| {
         id != DEFAULT_NS_ID && id < reg.next_id && reg.entries.iter().all(|r| r.id != id)
@@ -1133,11 +1125,7 @@ impl Namespace {
     /// Returns [`VsdbError::ReadOnly`] in read-only mode, or a storage/
     /// namespace error if the requested placement cannot be created.
     pub fn create_with(opts: NamespaceOpts) -> Result<Namespace> {
-        if vsdb_is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "namespace creation",
-            });
-        }
+        check_writable(vsdb_is_read_only(), "namespace creation")?;
         #[cfg(test)]
         tests::pause_before_freeze();
         // The registry materializes under the default base dir, pinning it.
@@ -1145,11 +1133,7 @@ impl Namespace {
         // configuration so a racing `vsdb_configure` either completes first
         // (caught by the re-check below) or fails with `BaseDirFrozen`.
         let base = vsdb_try_get_base_dir()?;
-        if vsdb_is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "namespace creation",
-            });
-        }
+        check_writable(vsdb_is_read_only(), "namespace creation")?;
         let shards = opts.shards.clamp(1, 64);
 
         let _g = REGISTRY_LOCK.lock();
@@ -1621,22 +1605,14 @@ impl Namespace {
     /// first). A crash between the registry update and the tree removal
     /// leaves an orphaned-but-harmless dir.
     pub fn destroy(id: NsId) -> Result<()> {
-        if vsdb_is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "namespace destruction",
-            });
-        }
+        check_writable(vsdb_is_read_only(), "namespace destruction")?;
         if id == DEFAULT_NS_ID {
             return Err(ns_err("the default namespace cannot be destroyed"));
         }
         #[cfg(test)]
         tests::pause_before_freeze();
         let base = vsdb_try_get_base_dir()?;
-        if vsdb_is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "namespace destruction",
-            });
-        }
+        check_writable(vsdb_is_read_only(), "namespace destruction")?;
         let _g = REGISTRY_LOCK.lock();
         // The not-open check MUST run under REGISTRY_LOCK: `open` inserts
         // into OPEN_NAMESPACES while holding it, so checking here closes
@@ -1669,11 +1645,7 @@ impl Namespace {
     ///
     /// The target must not be open in this process.
     pub fn relocate(id: NsId, new_path: impl AsRef<Path>) -> Result<()> {
-        if vsdb_is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "namespace relocation",
-            });
-        }
+        check_writable(vsdb_is_read_only(), "namespace relocation")?;
         if id == DEFAULT_NS_ID {
             return Err(ns_err(
                 "the default namespace's root is the base dir; relocate it \
@@ -1683,11 +1655,7 @@ impl Namespace {
         #[cfg(test)]
         tests::pause_before_freeze();
         let base = vsdb_try_get_base_dir()?;
-        if vsdb_is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "namespace relocation",
-            });
-        }
+        check_writable(vsdb_is_read_only(), "namespace relocation")?;
         let new_path = new_path.as_ref();
 
         let _g = REGISTRY_LOCK.lock();
@@ -1840,11 +1808,7 @@ fn ns_close_impl(
 
 impl RegistryFile {
     pub(super) fn save(&self, base: &Path) -> Result<()> {
-        if vsdb_is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "namespace registry write",
-            });
-        }
+        check_writable(vsdb_is_read_only(), "namespace registry write")?;
         let mut bytes = REGISTRY_MAGIC.to_vec();
         postcard::to_io(self, &mut bytes)?;
         REGISTRY_DIR_UNSYNCED.store(true, Ordering::Release);

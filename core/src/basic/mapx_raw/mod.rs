@@ -21,7 +21,7 @@ mod test;
 use crate::common::{
     ColocatedEdits, DEFAULT_NS_ID, InstanceId, Namespace, RawKey, RawRangeBounds,
     RawValue, engine,
-    error::{Result, VsdbError},
+    error::{Result, VsdbError, check_writable},
 };
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, fs};
@@ -254,11 +254,7 @@ impl MapxRaw {
         there: &[(&[u8], &[u8])],
     ) -> Result<()> {
         let ns = self.namespace();
-        if ns.is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "co-located insert",
-            });
-        }
+        check_writable(ns.is_read_only(), "co-located insert")?;
         if !std::ptr::eq(ns.engine(), other.namespace().engine()) {
             return Err(VsdbError::InvalidConfig {
                 detail: "co-located insert requires maps in one namespace".into(),
@@ -281,11 +277,7 @@ impl MapxRaw {
             return Ok(());
         };
         let ns = anchor.namespace();
-        if ns.is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "co-located write",
-            });
-        }
+        check_writable(ns.is_read_only(), "co-located write")?;
         if rest
             .iter()
             .any(|(map, _)| !std::ptr::eq(ns.engine(), map.namespace().engine()))
@@ -355,11 +347,7 @@ impl MapxRaw {
         key: impl AsRef<[u8]>,
         edit: impl FnOnce(&mut RawValue) -> R,
     ) -> Result<Option<R>> {
-        if self.namespace().is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "value update",
-            });
-        }
+        check_writable(self.namespace().is_read_only(), "value update")?;
         let Some(mut guard) = self.try_value_mut(key)? else {
             return Ok(None);
         };
@@ -653,11 +641,7 @@ impl MapxRaw {
     /// Returns [`VsdbError::ReadOnly`] in read-only mode, or an I/O/encoding
     /// error if the metadata cannot be written.
     pub fn save_meta(&self) -> Result<InstanceId> {
-        if self.namespace().is_read_only() {
-            return Err(VsdbError::ReadOnly {
-                operation: "metadata save",
-            });
-        }
+        check_writable(self.namespace().is_read_only(), "metadata save")?;
         let id = self.try_instance_id()?;
         let path = self.namespace().meta_path(id.map_id);
         crate::common::create_dir_all_durable(path.parent().expect("has parent"))?;
