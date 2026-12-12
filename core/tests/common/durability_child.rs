@@ -288,11 +288,12 @@ fn force_kill(child: &mut Child) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
 
     #[link(name = "kernel32")]
+    // SAFETY: The system ABI and parameter types match HANDLE, UINT and BOOL.
     unsafe extern "system" {
         fn TerminateProcess(process: std::os::windows::io::RawHandle, code: u32) -> i32;
     }
 
-    // The child owns a valid process handle for the duration of this call.
+    // SAFETY: The child owns a valid process handle for the duration of this call.
     if unsafe { TerminateProcess(child.as_raw_handle(), FORCED_EXIT_CODE) } == 0 {
         Err(std::io::Error::last_os_error())
     } else {

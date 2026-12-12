@@ -1687,10 +1687,13 @@ fn import_export(export_path: &Path, fresh_base: &Path, resolve: bool) -> Result
 #[cfg(all(feature = "v20", target_os = "linux"))]
 fn publish_directory(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     use std::{ffi::{c_char, CString}, os::unix::ffi::OsStrExt};
+    // SAFETY: The declaration matches Linux renameat2 with int directory
+    // descriptors, const char pointers and unsigned int flags.
     unsafe extern "C" { fn renameat2(olddirfd: i32, oldpath: *const c_char, newdirfd: i32, newpath: *const c_char, flags: u32) -> i32; }
     let source = CString::new(source.as_os_str().as_bytes())?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
-    // Both C strings remain valid for the call; RENAME_NOREPLACE protects the destination.
+    // SAFETY: Both NUL-terminated strings outlive the call. The directory
+    // descriptors are AT_FDCWD and the flag is RENAME_NOREPLACE.
     if unsafe { renameat2(-100, source.as_ptr(), -100, destination.as_ptr(), 1) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -1700,10 +1703,12 @@ fn publish_directory(source: &Path, destination: &Path) -> Result<(), Box<dyn Er
 #[cfg(all(feature = "v20", target_os = "macos"))]
 fn publish_directory(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
     use std::{ffi::{c_char, CString}, os::unix::ffi::OsStrExt};
+    // SAFETY: The declaration matches macOS renamex_np with two const char
+    // pointers and unsigned int flags.
     unsafe extern "C" { fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32; }
     let source = CString::new(source.as_os_str().as_bytes())?;
     let destination = CString::new(destination.as_os_str().as_bytes())?;
-    // RENAME_EXCL prevents replacing a destination created concurrently.
+    // SAFETY: Both NUL-terminated strings outlive the call. The flag is RENAME_EXCL.
     if unsafe { renamex_np(source.as_ptr(), destination.as_ptr(), 0x4) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
