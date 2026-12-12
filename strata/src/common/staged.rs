@@ -66,15 +66,6 @@ impl StagedRows {
         }
     }
 
-    /// Read-your-writes point lookup: the overlay wins over `store`.
-    #[cfg(test)]
-    pub(crate) fn get_over(&self, store: &MapxRaw, key: &[u8]) -> Option<Vec<u8>> {
-        match self.staged_value(key) {
-            Some(value) => value.map(<[u8]>::to_vec),
-            None => store.get(key),
-        }
-    }
-
     /// Fallible read-your-writes point lookup preserving engine storage errors.
     pub(crate) fn try_get_over(
         &self,
@@ -104,20 +95,13 @@ impl StagedRows {
         hi: Option<&[u8]>,
     ) -> Result<TryMergeScan<'a>> {
         let lo = lo.to_vec();
+        let hi = hi.map_or(Bound::Unbounded, |h| Bound::Excluded(h.to_vec()));
         let disk = if self.wiped {
             None
         } else {
-            let disk_hi = match hi {
-                Some(h) => Bound::Excluded(h.to_vec()),
-                None => Bound::Unbounded,
-            };
-            Some(store.try_range((Bound::Included(lo.clone()), disk_hi))?)
+            Some(store.try_range((Bound::Included(lo.clone()), hi.clone()))?)
         };
-        let over_hi = match hi {
-            Some(h) => Bound::Excluded(h.to_vec()),
-            None => Bound::Unbounded,
-        };
-        let over = self.rows.range((Bound::Included(lo), over_hi));
+        let over = self.rows.range((Bound::Included(lo), hi));
         Ok(TryMergeScan {
             disk,
             disk_peek: None,
@@ -133,37 +117,6 @@ impl StagedRows {
     ) -> Result<TryMergeScan<'a>> {
         let hi = prefix_successor(prefix);
         self.try_scan_range(store, prefix, hi.as_deref())
-    }
-
-    /// Read-your-writes prefix scan: merges the committed rows with the
-    /// overlay (staged inserts appear, staged deletes disappear), in key
-    /// order.
-    #[cfg(test)]
-    pub(crate) fn scan_prefix<'a>(
-        &'a self,
-        store: &'a MapxRaw,
-        prefix: &[u8],
-    ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + 'a {
-        let lo = prefix.to_vec();
-        let hi = prefix_successor(prefix);
-        let disk_hi = match &hi {
-            Some(h) => Bound::Excluded(h.clone()),
-            None => Bound::Unbounded,
-        };
-        let disk = store
-            .range((Bound::Included(lo.clone()), disk_hi))
-            // A wiped overlay sees the committed store as empty; take(0)
-            // never polls (and thus never decodes) the disk stream.
-            .take(if self.wiped { 0 } else { usize::MAX });
-        let over_hi = match &hi {
-            Some(h) => Bound::Excluded(h.clone()),
-            None => Bound::Unbounded,
-        };
-        let over = self.rows.range((Bound::Included(lo), over_hi));
-        MergeScan {
-            disk: disk.peekable(),
-            over: over.peekable(),
-        }
     }
 
     /// Commits every staged row (and the wipe, if staged) through a
@@ -253,53 +206,26 @@ impl TryMergeScan<'_> {
     }
 }
 
-/// Ordered merge of the committed stream with the overlay stream.
-#[cfg(test)]
-struct MergeScan<'a, D>
-where
-    D: Iterator<Item = (Vec<u8>, Vec<u8>)>,
-{
-    disk: std::iter::Peekable<D>,
-    over: std::iter::Peekable<
-        std::collections::btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>,
-    >,
-}
-
-#[cfg(test)]
-impl<D> Iterator for MergeScan<'_, D>
-where
-    D: Iterator<Item = (Vec<u8>, Vec<u8>)>,
-{
-    type Item = (Vec<u8>, Vec<u8>);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let take_over = match (self.disk.peek(), self.over.peek()) {
-                (None, None) => return None,
-                (Some(_), None) => false,
-                (None, Some(_)) => true,
-                (Some((dk, _)), Some((ok, _))) => *ok <= dk,
-            };
-            if take_over {
-                let (ok, ov) = self.over.next().expect("peeked");
-                // The overlay shadows the committed row with the same key.
-                if self.disk.peek().is_some_and(|(dk, _)| dk == ok) {
-                    self.disk.next();
-                }
-                match ov {
-                    Some(v) => return Some((ok.clone(), v.clone())),
-                    None => continue, // staged delete
-                }
-            } else {
-                return self.disk.next();
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn get_over(staged: &StagedRows, store: &MapxRaw, key: &[u8]) -> Option<Vec<u8>> {
+        staged.try_get_over(store, key).unwrap()
+    }
+
+    fn scan_prefix(
+        staged: &StagedRows,
+        store: &MapxRaw,
+        prefix: &[u8],
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut scan = staged.try_scan_prefix(store, prefix).unwrap();
+        let mut rows = Vec::new();
+        while let Some(row) = scan.try_next().unwrap() {
+            rows.push(row);
+        }
+        rows
+    }
 
     #[test]
     fn merge_scan_overlay_semantics() {
@@ -314,12 +240,12 @@ mod tests {
         staged.put(vec![1, 3], vec![30]); // add new
         staged.put(vec![1, 4], vec![41]); // overwrite committed
 
-        assert_eq!(staged.get_over(&store, &[1, 1]), Some(vec![10]));
-        assert_eq!(staged.get_over(&store, &[1, 2]), None);
-        assert_eq!(staged.get_over(&store, &[1, 3]), Some(vec![30]));
-        assert_eq!(staged.get_over(&store, &[1, 4]), Some(vec![41]));
+        assert_eq!(get_over(&staged, &store, &[1, 1]), Some(vec![10]));
+        assert_eq!(get_over(&staged, &store, &[1, 2]), None);
+        assert_eq!(get_over(&staged, &store, &[1, 3]), Some(vec![30]));
+        assert_eq!(get_over(&staged, &store, &[1, 4]), Some(vec![41]));
 
-        let scanned: Vec<_> = staged.scan_prefix(&store, &[1]).collect();
+        let scanned = scan_prefix(&staged, &store, &[1]);
         assert_eq!(
             scanned,
             vec![
@@ -349,10 +275,10 @@ mod tests {
 
         // Reads treat the committed store as empty; only post-wipe
         // staged rows are visible.
-        assert_eq!(staged.get_over(&store, &[1, 1]), None);
-        assert_eq!(staged.get_over(&store, &[1, 9]), None);
-        assert_eq!(staged.get_over(&store, &[1, 3]), Some(vec![30]));
-        let scanned: Vec<_> = staged.scan_prefix(&store, &[1]).collect();
+        assert_eq!(get_over(&staged, &store, &[1, 1]), None);
+        assert_eq!(get_over(&staged, &store, &[1, 9]), None);
+        assert_eq!(get_over(&staged, &store, &[1, 3]), Some(vec![30]));
+        let scanned = scan_prefix(&staged, &store, &[1]);
         assert_eq!(scanned, vec![(vec![1, 3], vec![30])]);
 
         // The wipe and the post-wipe rows commit as one batch.
