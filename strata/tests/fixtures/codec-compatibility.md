@@ -261,8 +261,9 @@ parent row plus a child override and deletion mask, a retained commit with a
 pending edit on main and a diverging pending branch edit, and a populated plus
 an empty vector index. The exporter checks the persisted edge and the
 child's owner, rejects additional children or grandchildren,
-exports every branch name, and records the pending edits on both main and the
-feature branch.
+and records the names and pending edits of both branches. Export and import
+require exactly `main` and the named feature branch. Verification checks each
+branch's head, working view and pending diff, even when that diff is empty.
 `export` reads those collections back by public v19 operations:
 `Mapx` iteration for paths, each DAG node's prefix-2 raw rows
 (`[1, payload…]` overrides, `[0]` deletion masks), `list_branches`,
@@ -290,21 +291,34 @@ cp -a "$SCRATCH"/fresh "$SCRATCH"/before-verification
 diff -qr "$SCRATCH"/before-verification "$SCRATCH"/fresh
 ```
 
-The rehearsal represents one root and one child. An extra node must stop
-the import before publication, even when path collisions are resolved.
+The rehearsal represents one root, one child and two branches. An extra
+node or branch must stop the import before publication, even when path
+collisions are resolved. A clean feature branch should round-trip.
 
 ```sh
-python3 - "$SCRATCH/records/export.json" "$SCRATCH/extra-child.json" <<'PY'
+python3 - "$SCRATCH" <<'PY'
 import json, pathlib, sys
-doc = json.loads(pathlib.Path(sys.argv[1]).read_text())
+root = pathlib.Path(sys.argv[1])
+doc = json.loads((root / "records/export.json").read_text())
 doc["dag_nodes"].append(dict(doc["dag_nodes"][1], overrides=[[21, 55]]))
-pathlib.Path(sys.argv[2]).write_text(json.dumps(doc))
+(root / "extra-child.json").write_text(json.dumps(doc))
+doc["dag_nodes"].pop()
+history = doc["versioned"]
+history["branch_names"].append("third")
+(root / "extra-branch.json").write_text(json.dumps(doc))
+history["branch_names"].pop()
+history.update(feature_snapshot=history["main_entries"], pending_added=[], pending_removed=[])
+(root / "clean.json").write_text(json.dumps(doc))
 PY
-if "$V20" import "$SCRATCH/extra-child.json" "$SCRATCH/incomplete" --resolve-last; then
-  echo "unexpected import of an extra child" >&2
-  exit 1
-fi
-test ! -e "$SCRATCH/incomplete" || exit 1
+for case in extra-child extra-branch; do
+  if "$V20" import "$SCRATCH/$case.json" "$SCRATCH/incomplete" --resolve-last; then
+    echo "unexpected import of $case" >&2
+    exit 1
+  fi
+  test ! -e "$SCRATCH/incomplete" || exit 1
+done
+"$V20" import "$SCRATCH/clean.json" "$SCRATCH/clean" --resolve-last
+"$V20" verify-import "$SCRATCH/clean.json" "$SCRATCH/clean"
 ```
 
 The export record includes the source commit and branch IDs, the vector

@@ -109,12 +109,10 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 use std::net::SocketAddr;
 
 use vsdb::{
-    BranchId, CommitId, DagMap, HnswConfig, InstanceId, KeyEnDe, Mapx, MapxRaw,
+    BranchId, CommitId, DagMap, DiffEntry, HnswConfig, InstanceId, KeyEnDe, Mapx, MapxRaw,
     MetricKind, ValueEnDe, VecDexCosine, VecDexDyn, VecDexL2, VerMap, VsdbOptions,
     vsdb_configure,
 };
-#[cfg(not(feature = "v20"))]
-use vsdb::DiffEntry;
 
 #[cfg(feature = "v20")]
 use vsdb::{CanonicalPath, SocketAddrValue};
@@ -1194,8 +1192,17 @@ fn decode_raw_rows_with_masks(id: InstanceId) -> Result<Vec<(u64, Option<u32>)>,
     Ok(rows)
 }
 
+fn check_branch_names(names: &[String], feature: &str) -> Result<(), Box<dyn Error>> {
+    if feature == "main" || names.len() != 2
+        || !names.iter().any(|name| name == "main")
+        || !names.iter().any(|name| name == feature)
+    {
+        return Err("the rehearsal requires main and exactly one named feature branch".into());
+    }
+    Ok(())
+}
+
 /// Splits a branch's pending edits into additions/modifications and removals.
-#[cfg(not(feature = "v20"))]
 fn collect_pending(
     versioned: &VerMap<u64, u32>,
     branch: BranchId,
@@ -1303,12 +1310,12 @@ fn export_store(
         .map(|(_, name)| name)
         .collect();
     branch_names.sort();
-    let branch_name = versioned
-        .list_branches()
-        .into_iter()
-        .find(|(id, _)| *id == feature)
-        .map(|(_, name)| name)
+    if versioned.branch_name(main).as_deref() != Some("main") {
+        return Err("the rehearsal requires the main branch to be named main".into());
+    }
+    let branch_name = versioned.branch_name(feature)
         .ok_or("export source is missing the feature branch")?;
+    check_branch_names(&branch_names, &branch_name)?;
     let commit_parents = versioned
         .get_commit(commit)
         .ok_or("export source is missing the retained commit")?
@@ -1486,13 +1493,7 @@ fn import_stage(
         vec_plans.push((export, config, metric));
     }
 
-    // The destination always owns the reserved `main` branch, and the
-    // allocation branch name is derived to avoid `branch_name`; reject the
-    // remaining conflict before any destination write.
-    if doc.versioned.branch_name == "main" {
-        return Err("exported branch uses the reserved main name".into());
-    }
-
+    check_branch_names(&doc.versioned.branch_names, &doc.versioned.branch_name)?;
     config_writable(fresh_base)?;
 
     // Path records: one row per canonical key. With explicit resolution the
@@ -1800,38 +1801,33 @@ fn verify_import(
         .collect();
     assert_eq!(&main_snapshot, expected_main);
     let main_head = versioned.head_commit(versioned.main_branch())?.ok_or("main head missing")?;
+    assert_eq!(result.source_main_head_raw, doc.versioned.source_main_head_raw);
+    if doc.versioned.source_main_head_raw == doc.versioned.source_main_commit_raw {
+        assert_eq!(main_head.id(), imported_commit.id());
+    } else {
+        assert_eq!(main_head.parents(), [imported_commit.id()]);
+    }
     assert_eq!(main_head.id().raw(), result.main_head_raw);
     assert_ne!(result.main_head_raw, doc.versioned.source_main_head_raw);
     assert_eq!(versioned.at(main_head.id())?.iter().collect::<Vec<_>>(), doc.versioned.main_head_entries);
-    let (actual_added, actual_removed) = {
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
-        for entry in versioned.diff_uncommitted(versioned.main_branch())? {
-            match entry {
-                vsdb::DiffEntry::Added { key, value } | vsdb::DiffEntry::Modified { key, new_value: value, .. } => added.push((key, value)),
-                vsdb::DiffEntry::Removed { key, .. } => removed.push(key),
-            }
-        }
-        (added, removed)
-    };
-    assert_eq!(actual_added, doc.versioned.pending_main_added);
-    assert_eq!(actual_removed, doc.versioned.pending_main_removed);
-    let main_pending = !doc.versioned.pending_main_added.is_empty()
-        || !doc.versioned.pending_main_removed.is_empty();
+    let feature = BranchId::from_raw(result.feature_branch_raw);
+    assert_eq!(versioned.branch_id(&doc.versioned.branch_name), Some(feature));
+    assert_eq!(versioned.branch_id("main"), Some(versioned.main_branch()));
     assert_eq!(
-        versioned.has_uncommitted(versioned.main_branch())?,
-        main_pending,
-        "pending main state was not restored"
+        versioned.head_commit(feature)?.map(|head| head.id()),
+        Some(imported_commit.id())
     );
-    let feature_snapshot: Vec<(u64, u32)> = versioned
-        .snapshot(BranchId::from_raw(result.feature_branch_raw))?
-        .iter()
-        .collect();
+    let feature_snapshot: Vec<_> = versioned.snapshot(feature)?.iter().collect();
     assert_eq!(feature_snapshot, doc.versioned.feature_snapshot);
-    assert!(
-        versioned
-            .has_uncommitted(BranchId::from_raw(result.feature_branch_raw))?
-    );
+    for (branch, added, removed) in [
+        (versioned.main_branch(), &doc.versioned.pending_main_added, &doc.versioned.pending_main_removed),
+        (feature, &doc.versioned.pending_added, &doc.versioned.pending_removed),
+    ] {
+        let (actual_added, actual_removed) = collect_pending(&versioned, branch)?;
+        assert_eq!(&actual_added, added);
+        assert_eq!(&actual_removed, removed);
+        assert_eq!(versioned.has_uncommitted(branch)?, !added.is_empty() || !removed.is_empty());
+    }
 
     // Application references were rewritten to the destination IDs.
     let refs = Mapx::<String, u64>::from_meta(result.refs)?;
