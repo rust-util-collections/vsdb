@@ -25,10 +25,7 @@ impl<'de, K: KeyEnDe, V: ValueEnDe> Deserialize<'de> for DagMap<K, V> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> StdResult<Self, D::Error> {
         crate::common::deserialize_prefix_handle::<Self, _, _>(d, |frame| {
             Ok(Self {
-                inner: DagMapRawKey {
-                    inner: DagMapRaw::from_frame(frame)?,
-                    _p: PhantomData,
-                },
+                inner: DagMapRawKey::wrap(DagMapRaw::from_frame(frame)?),
                 key: PhantomData,
             })
         })
@@ -126,12 +123,8 @@ impl<K: KeyEnDe, V: ValueEnDe> DagMap<K, V> {
         crate::common::load_typed_instance_meta_checked(
             id.into(),
             |frame| {
-                DagMapRaw::from_frame(frame).map(|inner| {
-                    Self::wrap(DagMapRawKey {
-                        inner,
-                        _p: PhantomData,
-                    })
-                })
+                DagMapRaw::from_frame(frame)
+                    .map(|inner| Self::wrap(DagMapRawKey::wrap(inner)))
             },
             Self::instance_id,
         )

@@ -44,12 +44,18 @@ pub struct DagMapRawKey<V> {
     pub(super) _p: PhantomData<V>,
 }
 
-impl<V> Clone for DagMapRawKey<V> {
-    fn clone(&self) -> Self {
+impl<V> DagMapRawKey<V> {
+    pub(super) fn wrap(inner: DagMapRaw) -> Self {
         Self {
-            inner: self.inner.clone(),
+            inner,
             _p: PhantomData,
         }
+    }
+}
+
+impl<V> Clone for DagMapRawKey<V> {
+    fn clone(&self) -> Self {
+        Self::wrap(self.inner.clone())
     }
 }
 
@@ -83,10 +89,7 @@ impl<'de, V: ValueEnDe> Deserialize<'de> for DagMapRawKey<V> {
         D: serde::Deserializer<'de>,
     {
         crate::common::deserialize_prefix_handle::<Self, _, _>(deserializer, |frame| {
-            Ok(Self {
-                inner: DagMapRaw::from_frame(frame)?,
-                _p: PhantomData,
-            })
+            Ok(Self::wrap(DagMapRaw::from_frame(frame)?))
         })
     }
 }
@@ -97,10 +100,7 @@ where
 {
     /// Places a root in `ns`. A child inherits its parent's namespace and shard.
     pub fn new_in(ns: &crate::common::Namespace, parent: Option<&mut Self>) -> Self {
-        Self {
-            inner: DagMapRaw::new_in(ns, parent.map(|p| &mut p.inner)),
-            _p: PhantomData,
-        }
+        Self::wrap(DagMapRaw::new_in(ns, parent.map(|p| &mut p.inner)))
     }
 
     /// The namespace this structure lives in.
@@ -114,10 +114,7 @@ where
     /// (parented construction inherits the parent's namespace).
     #[inline(always)]
     pub fn new(parent: Option<&mut Self>) -> Self {
-        Self {
-            inner: DagMapRaw::new(parent.map(|p| &mut p.inner)),
-            _p: PhantomData,
-        }
+        Self::wrap(DagMapRaw::new(parent.map(|p| &mut p.inner)))
     }
 
     /// Consumes the `DagMapRawKey` and returns the inner `DagMapRaw`.
@@ -131,10 +128,7 @@ where
     /// Exclude every concurrent writer through aliases of the graph for the
     /// duration of the copy (see [`DagMapRaw::clone_in`]).
     pub fn clone_in(&self, ns: &crate::Namespace) -> Result<Self> {
-        Ok(Self {
-            inner: self.inner.clone_in(ns)?,
-            _p: PhantomData,
-        })
+        Ok(Self::wrap(self.inner.clone_in(ns)?))
     }
 
     /// Returns the unique instance ID of this `DagMapRawKey`.
@@ -167,12 +161,7 @@ where
         let id = instance_id.into();
         crate::common::load_typed_instance_meta_checked(
             id,
-            |frame| {
-                Ok(Self {
-                    inner: DagMapRaw::from_frame(frame)?,
-                    _p: PhantomData,
-                })
-            },
+            |frame| Ok(Self::wrap(DagMapRaw::from_frame(frame)?)),
             Self::instance_id,
         )
     }
@@ -261,10 +250,7 @@ where
     /// the full contract.
     #[inline(always)]
     pub fn prune(self) -> Result<DagHead<V>> {
-        self.inner.prune().map(|inner| Self {
-            inner,
-            _p: PhantomData,
-        })
+        self.inner.prune().map(Self::wrap)
     }
 
     /// Prunes children that are in the `include_targets` list.
