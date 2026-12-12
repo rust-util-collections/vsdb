@@ -61,7 +61,7 @@ define_map_wrapper! {
     #[doc = ""]
     #[doc = "# Fixed-array keys"]
     #[doc = ""]
-    #[doc = "The blanket serde codec supports `[u8; N]` keys only for `N <= 32`."]
+    #[doc = "The explicit array codec supports `[u8; N]` keys for `N <= 32`."]
     #[doc = "Use [`MapxOrd`](crate::MapxOrd) for longer arrays."]
     pub struct Mapx<K, V> {
         inner: MapxOrdRawKey<V>,

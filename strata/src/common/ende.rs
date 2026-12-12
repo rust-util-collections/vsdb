@@ -89,11 +89,11 @@ use std::{
 /// struct ManualKey(u64);
 /// impl vsdb::KeyEnDe for ManualKey {
 ///     fn encode_key_into(&self, dst: &mut Vec<u8>) -> vsdb::Result<()> {
-///         dst.push(self.0 as u8);
+///         dst.extend_from_slice(&self.0.to_be_bytes());
 ///         Ok(())
 ///     }
 ///     fn decode_key(bytes: &[u8]) -> vsdb::Result<Self> {
-///         Ok(Self(bytes[0] as u64))
+///         <u64 as vsdb::KeyEnDeOrdered>::from_slice(bytes).map(Self)
 ///     }
 /// }
 /// fn needs_key<T: vsdb::KeyEnDe>() {}
@@ -107,8 +107,8 @@ pub trait KeyEnDe: Eq + Sized {
     /// # Panics
     ///
     /// Panics when [`encode_key_into`](Self::encode_key_into) returns an
-    /// error, for example on a non-UTF-8 `PathBuf` or a pre-epoch
-    /// `SystemTime` under the blanket serde codec. Use
+    /// error, for example when a [`CanonicalPath`] contains a non-UTF-8
+    /// component. Use
     /// [`try_with_encoded_key`](Self::try_with_encoded_key) to observe the
     /// failure.
     fn encode_key(&self) -> RawBytes {
@@ -586,8 +586,8 @@ borrowed_keys!(Box<[u8]>, [u8]);
 
 /// Borrowed slice lookups for fixed-array keys.
 ///
-/// The `Self: KeyEnDe` bound holds through the serde blanket only for
-/// `N <= 32`; longer arrays use [`KeyEnDeOrdered`]'s `[u8; N]` support.
+/// The explicit array codecs implement [`KeyEnDe`] for `N <= 32`.
+/// [`KeyEnDeOrdered`] supports `[u8; N]` for every length.
 impl<const N: usize> KeyLookup<[u8]> for [u8; N]
 where
     Self: KeyEnDe,
