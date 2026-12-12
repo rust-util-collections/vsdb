@@ -2715,9 +2715,13 @@ mod tests {
         // bumped (under PREFIX_ALLOC_LOCK), so at any observation point
         // disk >= any mirror value read earlier, and it must already
         // cover everything we were issued.
+        let mirror = GLOBAL_CEILING.load(Ordering::Acquire);
         let disk = persisted_ceiling();
         assert!(disk > my_max, "persisted ceiling {disk} not above {my_max}");
-        assert!(disk >= GLOBAL_CEILING.load(Ordering::Acquire).min(disk));
+        assert!(
+            disk >= mirror,
+            "persisted ceiling {disk} behind mirror {mirror}"
+        );
     }
 
     #[test]
