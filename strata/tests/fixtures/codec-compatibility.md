@@ -10,13 +10,12 @@ bytes while incompatible v20 identities are rejected.
 
 ## Provenance
 
-- Sealed baseline: v19.0.9 at revision
-  `3ae82d5c2b4795d70dbfc314cebd5de62461e256`, the repository baseline for this
-  task and the revision the harness is built against. The referenced pre-fix
-  upstream PR revision is
-  `20e05746878d114d5b0134f01cdc898468a09f78`
-  (`rust-util-collections/vsdb` #32); its codec source
-  (`strata/src/common/ende.rs`) is byte-identical to the sealed baseline.
+- The sealed v19.0.9 baseline at revision
+  `3ae82d5c2b4795d70dbfc314cebd5de62461e256` produced the original fixture.
+  If that revision is absent from a checkout, use the v19.0.9 sources at
+  `20e05746878d114d5b0134f01cdc898468a09f78` for a local rehearsal.
+  Only `docs/audit.md` changed from the v19.0.9 bump at `b5d7ae4` to that
+  revision. Record which revision you used and compare the fixture bytes.
 - Writer: [`v19-driver.rs`](v19-driver.rs) in this directory, built against
   that sealed source. Its `write-fixture` mode calls the public v19
   `KeyEnDe::encode_key` / `ValueEnDe::encode_value` implementations for the
@@ -78,13 +77,17 @@ For each writer version, `populate` batch-inserts compatible rows, saves
 genuine handles and metadata, and records an inventory. The other version
 opens both views, fetches the expected rows, updates the map, DAG node and
 vector index, and flushes. The original writer then reopens and verifies the
-update. Run each order on disposable store copies:
+update. Run the following commands from the v20 repository root on
+disposable store copies.
 
 ```sh
 V19=/path/to/v19/compat_driver
 V20=/path/to/v20/compat_driver
 SCRATCH=$(mktemp -d /tmp/vsdb-compat.XXXXXX)
 trap 'rm -rf -- "$SCRATCH"' EXIT
+
+"$V19" write-fixture "$SCRATCH/v19-codecs.postcard"
+cmp "$SCRATCH/v19-codecs.postcard" strata/tests/fixtures/v19-codecs.postcard
 
 # Order A: v20 writes, v19 reads and updates, v20 verifies.
 "$V20" populate      "$SCRATCH"/case-a/store "$SCRATCH"/case-a/records
@@ -244,7 +247,9 @@ pin both forms to fixed literals.
 
 ## Cross-version handle rejection
 
-The saved-handle envelope is `[len][VSTYPE04][type tag][map id][ns][extra]`.
+The saved-handle envelope is
+`[postcard length][VSTYPE04][type tag][map id][ns][extra length][extra]`.
+The extra length is a four-byte little-endian integer, even when the payload has no extra bytes.
 The type tag is FNV-1a over the module-qualified Rust type name. v20's
 `Mapx<CanonicalPath, _>` name differs from v19's `Mapx<PathBuf, _>` name, so
 each reader rejects the other's saved metadata and serialized handles before

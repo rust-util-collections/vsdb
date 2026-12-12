@@ -159,8 +159,10 @@ iteration, `VerMap::list_branches`/`get_commit`, and the v19
 `ValueEnDe`/`KeyEnDe` implementations). `DagMapRaw::child_ids` returns opaque
 edge tokens, not child `InstanceId` values, so it cannot enumerate child
 stores; walk each node's prefix-1 edges and prefix-2 rows instead (step 5).
-The v19 fixture in `strata/tests/fixtures/` records representative legacy
-bytes.
+The [compatibility harness](../strata/tests/fixtures/codec-compatibility.md)
+includes representative v19 bytes and a two-process export and import
+rehearsal. Its example handles one DAG root with one child and a VerMap
+with two branches. Inventory the full topology of your application separately.
 
 ```rust
 // Run with the v19 binary against the backup. The record type and its JSON
