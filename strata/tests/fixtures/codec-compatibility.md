@@ -66,6 +66,12 @@ cargo build                                    # v19.0.9 driver
 cargo build --features v20                     # v20 candidate driver
 ```
 
+Run `cargo test` in the v19 scratch crate and `cargo test --features v20`
+in the v20 crate, each with its own [temporary database directory](../../../docs/ai/commit-protocol.md#per-unit-validate-and-commit).
+The framing test checks that the driver rejects truncated handles, unexpected
+payload lengths and trailing bytes before treating a refused open as evidence
+of a schema mismatch.
+
 ## Compatible cross-version round trip
 
 For each writer version, `populate` batch-inserts compatible rows, saves

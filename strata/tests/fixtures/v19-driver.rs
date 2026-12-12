@@ -201,8 +201,43 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn decode_exact<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Box<dyn Error>> {
+    let (value, rest) = postcard::take_from_bytes(bytes)?;
+    if !rest.is_empty() {
+        return Err("trailing bytes in postcard handle".into());
+    }
+    Ok(value)
+}
+
 fn read_postcard<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
-    Ok(postcard::from_bytes(&read_bytes(path)?)?)
+    decode_exact(&read_bytes(path)?)
+}
+
+// A broken frame cannot serve as evidence of an incompatible type tag.
+fn handle_payload(frame: &[u8], extra: usize) -> Result<&[u8], Box<dyn Error>> {
+    let payload: &[u8] = decode_exact(frame)?;
+    if payload.len() != 36 + extra || &payload[..8] != b"VSTYPE04"
+        || u32::from_le_bytes(payload[32..36].try_into()?) as usize != extra
+    {
+        return Err("invalid typed handle frame".into());
+    }
+    Ok(payload)
+}
+
+#[test]
+fn handle_checks_require_one_complete_frame() {
+    for extra in [0u32, 9] {
+        let mut payload = vec![0; 36 + extra as usize];
+        payload[..8].copy_from_slice(b"VSTYPE04");
+        payload[32..36].copy_from_slice(&extra.to_le_bytes());
+        let mut frame = postcard::to_allocvec(&payload).unwrap();
+        assert_eq!(handle_payload(&frame, extra as usize).unwrap(), payload);
+        assert!(handle_payload(&frame, 1).is_err());
+        assert!(handle_payload(&frame[..frame.len() - 1], extra as usize).is_err());
+        frame.push(0);
+        assert!(handle_payload(&frame, extra as usize).is_err());
+        assert!(decode_exact::<Vec<u8>>(&frame).is_err());
+    }
 }
 
 fn write_postcard<T: Serialize>(path: &Path, value: &T) -> Result<(), Box<dyn Error>> {
@@ -575,8 +610,9 @@ fn reject_incompatible(base: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
 
     // Incompatible key schema, through a handle and through saved metadata.
     let key_bytes = read_bytes(&dir.join("key_schema.handle"))?;
+    handle_payload(&key_bytes, 0)?;
     assert!(
-        postcard::from_bytes::<Mapx<PathKey, u32>>(&key_bytes).is_err(),
+        decode_exact::<Mapx<PathKey, u32>>(&key_bytes).is_err(),
         "key schema handle was accepted"
     );
     assert!(
@@ -586,8 +622,9 @@ fn reject_incompatible(base: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
 
     // Incompatible value schema.
     let value_bytes = read_bytes(&dir.join("value_schema.handle"))?;
+    handle_payload(&value_bytes, 0)?;
     assert!(
-        postcard::from_bytes::<Mapx<u64, SocketValue>>(&value_bytes).is_err(),
+        decode_exact::<Mapx<u64, SocketValue>>(&value_bytes).is_err(),
         "value schema handle was accepted"
     );
     assert!(
@@ -597,8 +634,9 @@ fn reject_incompatible(base: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
 
     // Incompatible nested handle.
     let nested_bytes = read_bytes(&dir.join("nested.handle"))?;
+    handle_payload(&nested_bytes, 0)?;
     assert!(
-        postcard::from_bytes::<Mapx<u64, Mapx<PathKey, u32>>>(&nested_bytes)
+        decode_exact::<Mapx<u64, Mapx<PathKey, u32>>>(&nested_bytes)
             .is_err(),
         "nested handle was accepted"
     );
@@ -610,8 +648,9 @@ fn reject_incompatible(base: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
 
     // Incompatible DagMap typed metadata view.
     let dag_bytes = read_bytes(&dir.join("dag_schema.handle"))?;
+    handle_payload(&dag_bytes, 9)?;
     assert!(
-        postcard::from_bytes::<DagMap<PathKey, u32>>(&dag_bytes).is_err(),
+        decode_exact::<DagMap<PathKey, u32>>(&dag_bytes).is_err(),
         "DagMap schema handle was accepted"
     );
     assert!(
@@ -622,8 +661,9 @@ fn reject_incompatible(base: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
 
     // Incompatible VecDex schema: the persisted metric is part of the type.
     let vec_bytes = read_bytes(&dir.join("vec_schema.handle"))?;
+    handle_payload(&vec_bytes, 9)?;
     assert!(
-        postcard::from_bytes::<VecDexCosine<u64>>(&vec_bytes).is_err(),
+        decode_exact::<VecDexCosine<u64>>(&vec_bytes).is_err(),
         "VecDex Cosine reader accepted an L2 schema handle"
     );
     assert!(
@@ -636,19 +676,17 @@ fn reject_incompatible(base: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
     // matching L2 type: the frame tag still passes, so this exercises the
     // binding check rather than the type tag.
     let mut tampered = vec_bytes.clone();
-    let (payload, end) =
-        read_postcard_bytes(&tampered).ok_or("bad vec frame")?;
     // The handle payload is a 36-byte header followed by the 9-byte binding:
     // one layout-version byte and eight digest bytes. Flip a digest byte so a
     // reader that checks only the version cannot pass.
-    let binding_start = end - payload.len() + 36;
+    let binding_start = tampered.len() - 9;
     tampered[binding_start + 1] ^= 0xff;
     assert!(
-        postcard::from_bytes::<VecDexL2<u64>>(&tampered).is_err(),
+        decode_exact::<VecDexL2<u64>>(&tampered).is_err(),
         "tampered VecDex schema binding was accepted"
     );
     assert!(
-        postcard::from_bytes::<VecDexL2<u64>>(&vec_bytes).is_ok(),
+        decode_exact::<VecDexL2<u64>>(&vec_bytes).is_ok(),
         "the untampered L2 handle must open before binding is trusted"
     );
 
@@ -709,25 +747,6 @@ fn write_bad_key_handle(
     Err("write-bad-key-handle requires a v20 build".into())
 }
 
-/// Reads a postcard `bytes` field (varint length prefix + payload).
-fn read_postcard_bytes(frame: &[u8]) -> Option<(&[u8], usize)> {
-    let mut value = 0usize;
-    let mut shift = 0;
-    for (index, &byte) in frame.iter().enumerate() {
-        value |= usize::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            let start = index + 1;
-            let end = start.checked_add(value)?;
-            return frame.get(start..end).map(|payload| (payload, end));
-        }
-        shift += 7;
-        if shift > 28 {
-            return None;
-        }
-    }
-    None
-}
-
 #[cfg(not(feature = "v20"))]
 fn find_meta_file(base: &Path, map_id: u64, tag: u64, frame: &[u8]) -> Result<(), Box<dyn Error>> {
     let dir = base.join("__SYSTEM__").join("__instance_meta__");
@@ -759,34 +778,10 @@ fn reverse_reader(
     }
     config_read_only(base)?;
     let frame = read_bytes(handle)?;
-    if frame.is_empty() {
-        return Err("empty candidate frame".into());
-    }
-    let (payload, consumed) = read_postcard_bytes(&frame)
-        .ok_or("malformed candidate frame: bad length prefix")?;
-    if consumed != frame.len() {
-        return Err("malformed candidate frame: trailing bytes".into());
-    }
-    if payload.len() < 36 {
-        return Err("malformed candidate frame: short header".into());
-    }
-    if &payload[..8] != b"VSTYPE04" {
-        return Err("malformed candidate frame: wrong magic".into());
-    }
+    let payload = handle_payload(&frame, 0)?;
     let tag = u64::from_le_bytes(payload[8..16].try_into().unwrap());
     let map_id = u64::from_le_bytes(payload[16..24].try_into().unwrap());
     let ns = u64::from_le_bytes(payload[24..32].try_into().unwrap());
-    let extra_len = u32::from_le_bytes(payload[32..36].try_into().unwrap()) as usize;
-    if payload.len() - 36 != extra_len {
-        return Err("malformed candidate frame: payload length mismatch".into());
-    }
-    // A basic `Mapx` handle carries no collection-specific extra payload, so a
-    // non-empty extra is a malformed frame rather than the intended schema
-    // mismatch. Without this check a frame with appended bytes and adjusted
-    // length fields would be reported as a successful rejection.
-    if extra_len != 0 {
-        return Err("malformed candidate frame: unexpected extra payload".into());
-    }
 
     // 2. Cross-check the candidate's exact (map ID, namespace) identity with
     // the record the v20 writer saved next to the handle, so a changed ID or
@@ -839,8 +834,7 @@ fn reverse_reader(
     find_meta_file(base, map_id, tag, &frame)?;
 
     // 5. Same-store positive control: a genuine compatible v19 handle.
-    let control_bytes = read_bytes(control)?;
-    let control_map: Mapx<u64, String> = postcard::from_bytes(&control_bytes)
+    let control_map: Mapx<u64, String> = read_postcard(control)
         .map_err(|err| format!("positive control failed to open: {err}"))?;
     if control_map.get(&1).as_deref() != Some("one")
         || control_map.get(&2).as_deref() != Some("two")
@@ -849,7 +843,7 @@ fn reverse_reader(
     }
 
     // 6. Only now accept the schema rejection.
-    match postcard::from_bytes::<Mapx<PathBuf, u32>>(&frame) {
+    match decode_exact::<Mapx<PathBuf, u32>>(&frame) {
         Ok(_) => Err("v19 accepted the v20 handle".into()),
         Err(err) => {
             println!("v19 rejected the v20 handle: {err}");
