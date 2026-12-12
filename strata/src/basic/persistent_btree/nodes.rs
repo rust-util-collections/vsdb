@@ -3,7 +3,7 @@
 //! are relative to the start of the page.
 
 use super::types::NodeId;
-use crate::{Result, VsdbError};
+use crate::{Result, common::corrupt};
 
 pub(crate) const B: usize = 16;
 pub(crate) const MAX_KEYS: usize = 2 * B;
@@ -59,21 +59,19 @@ pub(crate) struct NodeView<'a> {
 
 impl<'a> NodeView<'a> {
     pub(crate) fn open(raw: &'a [u8]) -> Result<Self> {
-        let corrupt = || VsdbError::Corrupt {
-            detail: "invalid slotted B+ tree page".into(),
-        };
+        let invalid = || corrupt("invalid slotted B+ tree page");
         let [tag, count, ..] = *raw else {
-            return Err(corrupt());
+            return Err(invalid());
         };
         let len = usize::from(count);
         let leaf = match tag {
             0x18 => true,
             0x19 => false,
-            _ => return Err(corrupt()),
+            _ => return Err(invalid()),
         };
         let page = Self { raw, len, leaf };
         if len > MAX_KEYS || page.payload_start() > raw.len() {
-            return Err(corrupt());
+            return Err(invalid());
         }
         Ok(page)
     }
@@ -81,9 +79,9 @@ impl<'a> NodeView<'a> {
     pub(crate) fn open_committed(id: NodeId, raw: &'a [u8]) -> Result<Self> {
         let page = Self::open(raw)?;
         if id & !CLASS_MASK == 0 || page.len == 0 {
-            return Err(VsdbError::Corrupt {
-                detail: format!("empty or zero-id committed B+ tree page {id}"),
-            });
+            return Err(corrupt(format!(
+                "empty or zero-id committed B+ tree page {id}"
+            )));
         }
         page.check_id(id)?;
         Ok(page)
@@ -100,18 +98,14 @@ impl<'a> NodeView<'a> {
                 serial == 0 || serial >= id & !CLASS_MASK
             })
         {
-            return Err(VsdbError::Corrupt {
-                detail: format!("invalid child or class on page {id}"),
-            });
+            return Err(corrupt(format!("invalid child or class on page {id}")));
         }
         Ok(())
     }
 
     pub(super) fn validated_class(&self) -> Result<u64> {
         let mut class = if self.leaf { LEAF } else { 0 };
-        let invalid = || VsdbError::Corrupt {
-            detail: "invalid B+ tree slot offset, key order or child".into(),
-        };
+        let invalid = || corrupt("invalid B+ tree slot offset, key order or child");
         let mut pos = self.payload_start();
         for i in 0..self.len {
             let key_end = self.key_end(i);
@@ -215,9 +209,7 @@ impl<'a> NodeView<'a> {
     }
 
     pub(super) fn try_key(&self, i: usize) -> Result<&'a [u8]> {
-        let invalid = || VsdbError::Corrupt {
-            detail: "invalid B+ tree slot offset".into(),
-        };
+        let invalid = || corrupt("invalid B+ tree slot offset");
         if i >= self.len {
             return Err(invalid());
         }

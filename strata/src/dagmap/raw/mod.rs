@@ -7,7 +7,7 @@ mod test;
 use crate::{
     DagMapId, Namespace,
     common::{
-        InstanceId, PrefixFrame, UnwindMark, ensure_writable,
+        InstanceId, PrefixFrame, UnwindMark, corrupt, ensure_writable,
         error::{Result, VsdbError},
     },
 };
@@ -26,12 +26,6 @@ const DATA: [u8; 1] = [2];
 const END: [u8; 1] = [3];
 const MAGIC: [u8; 8] = *b"VSDAGN01";
 const LAYOUT: u8 = 1;
-
-fn corrupt(message: &str) -> VsdbError {
-    VsdbError::Corrupt {
-        detail: message.into(),
-    }
-}
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Parent {

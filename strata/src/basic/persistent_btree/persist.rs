@@ -185,8 +185,8 @@ impl PersistentBTree {
     }
 
     pub(crate) fn check_ceiling(&self, next: u64) -> Result<()> {
-        check_nodes_ceiling(&self.nodes, next, |id| VsdbError::Corrupt {
-            detail: format!("object ID {id} exceeds allocation ceiling {next}"),
+        check_nodes_ceiling(&self.nodes, next, |id| {
+            corrupt(format!("object ID {id} exceeds allocation ceiling {next}"))
         })
     }
 
@@ -552,9 +552,7 @@ impl PersistentBTree {
             batch.insert(REFS, &bytes);
             batch.delete_range(&ref_chunk_key(0), &REFS_CHUNK_END);
         } else {
-            let overflow = || VsdbError::Corrupt {
-                detail: "version checkpoint chunk count overflow".into(),
-            };
+            let overflow = || corrupt("version checkpoint chunk count overflow");
             let mut chunks = 0u32;
             for (i, chunk) in bytes.chunks(limit).enumerate() {
                 let index = u32::try_from(i).map_err(|_| overflow())?;
@@ -650,9 +648,8 @@ impl PersistentBTree {
             .collect();
         ids.sort_unstable_by_key(|id| id & !CLASS_MASK);
         for id in ids {
-            let invalid = || VsdbError::Corrupt {
-                detail: format!("invalid child ordering or occupancy at page {id}"),
-            };
+            let invalid =
+                || corrupt(format!("invalid child ordering or occupancy at page {id}"));
             let raw = self
                 .nodes
                 .try_get_with(object_key(id), |bytes| Ok(bytes.to_vec()))?

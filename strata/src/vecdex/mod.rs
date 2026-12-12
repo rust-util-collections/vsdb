@@ -64,7 +64,7 @@ mod hnsw;
 pub type VecDexDyn<K, S = f32> = VecDex<K, distance::MetricKind, S>;
 
 use crate::common::{
-    InstanceId, PREFIX_SIZE,
+    InstanceId, PREFIX_SIZE, corrupt,
     ende::{KeyEnDe, ValueEnDe},
     ensure_process_writable, ensure_writable,
     error::{Result, VsdbError},
@@ -223,12 +223,6 @@ fn schema_binding(bytes: &[u8]) -> [u8; 9] {
     let mut binding = [LAYOUT_VERSION; 9];
     binding[1..].copy_from_slice(&Keccak256::digest(bytes)[..8]);
     binding
-}
-
-fn corrupt(detail: impl Into<String>) -> VsdbError {
-    VsdbError::Corrupt {
-        detail: detail.into(),
-    }
 }
 
 impl GraphState {

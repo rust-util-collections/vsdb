@@ -31,7 +31,7 @@ pub use iter::BTreeIter;
 
 use crate::{
     common::{
-        InstanceId,
+        InstanceId, corrupt,
         error::{Result, VsdbError},
     },
     versioned::{
@@ -684,9 +684,7 @@ fn try_lookup_with<T>(
     fn check_child(parent: NodeId, child: NodeId) -> Result<NodeId> {
         let serial = child & !CLASS_MASK;
         if serial == 0 || serial >= parent & !CLASS_MASK {
-            return Err(VsdbError::Corrupt {
-                detail: format!("invalid tree child {child} in {parent}"),
-            });
+            return Err(corrupt(format!("invalid tree child {child} in {parent}")));
         }
         Ok(child)
     }
@@ -700,16 +698,12 @@ fn try_lookup_with<T>(
     fn step_cached_internal(id: NodeId, key: &[u8], bytes: &[u8]) -> Result<NodeId> {
         let page = NodeView::open(bytes)?;
         if page.leaf || page.len == 0 {
-            return Err(VsdbError::Corrupt {
-                detail: format!("invalid cached internal tree page {id}"),
-            });
+            return Err(corrupt(format!("invalid cached internal tree page {id}")));
         }
         let slot = page.try_lower_bound(key, true)?;
         let child = page.child(slot);
         if child & CLASS_MASK == BLOB {
-            return Err(VsdbError::Corrupt {
-                detail: format!("invalid tree child {child} in {id}"),
-            });
+            return Err(corrupt(format!("invalid tree child {child} in {id}")));
         }
         check_child(id, child)
     }
@@ -718,9 +712,7 @@ fn try_lookup_with<T>(
         return Ok(None);
     }
     if id & CLASS_MASK == BLOB {
-        return Err(VsdbError::Corrupt {
-            detail: format!("tree root {id} is a value blob"),
-        });
+        return Err(corrupt(format!("tree root {id} is a value blob")));
     }
     loop {
         if use_cache && id & CLASS_MASK == 0 {
@@ -743,9 +735,7 @@ fn try_lookup_with<T>(
                     let child = step_internal(id, key, bytes)?;
                     Ok((child, Arc::<[u8]>::from(bytes)))
                 })?
-                .ok_or_else(|| VsdbError::Corrupt {
-                    detail: format!("missing reachable tree object {id}"),
-                })?;
+                .ok_or_else(|| corrupt(format!("missing reachable tree object {id}")))?;
             runtime.page_cache.insert(id, raw);
             id = child;
             continue;
@@ -772,17 +762,15 @@ fn try_lookup_with<T>(
                     }
                     LeafValueRef::Blob(blob) => {
                         if blob & CLASS_MASK != BLOB {
-                            return Err(VsdbError::Corrupt {
-                                detail: format!("invalid value blob {blob} in {id}"),
-                            });
+                            return Err(corrupt(format!(
+                                "invalid value blob {blob} in {id}"
+                            )));
                         }
                         check_child(id, blob).map(Found::Object)
                     }
                 }
             })?
-            .ok_or_else(|| VsdbError::Corrupt {
-                detail: format!("missing reachable tree object {id}"),
-            })?;
+            .ok_or_else(|| corrupt(format!("missing reachable tree object {id}")))?;
         match probe {
             Found::Object(blob) => id = blob,
             Found::Value(value) => return Ok(value),
@@ -799,9 +787,7 @@ fn read_object(nodes: &MapxRawReader, id: NodeId) -> Vec<u8> {
 }
 
 fn missing_object(id: NodeId) -> VsdbError {
-    VsdbError::Corrupt {
-        detail: format!("missing B+ tree object {id}"),
-    }
+    corrupt(format!("missing B+ tree object {id}"))
 }
 
 fn try_read_object(nodes: &MapxRawReader, id: NodeId) -> Result<Vec<u8>> {
@@ -1038,9 +1024,7 @@ impl PersistentBTree {
     fn open_frame(
         crate::common::PrefixFrame(nodes, extra): crate::common::PrefixFrame<'_>,
     ) -> Result<Self> {
-        let invalid = || VsdbError::Corrupt {
-            detail: "invalid standalone tree allocator".into(),
-        };
+        let invalid = || corrupt("invalid standalone tree allocator");
         if !extra.is_empty() || nodes.try_contains_key([0])? {
             return Err(invalid());
         }
@@ -1265,12 +1249,10 @@ impl PersistentBTree {
                 .dirty_root;
             if root != EMPTY_ROOT {
                 assert!(refs.ready, "lookup requires initialized tree references");
-                let count =
-                    refs.counts
-                        .get_mut(&root)
-                        .ok_or_else(|| VsdbError::Corrupt {
-                            detail: format!("untracked branch root {root}"),
-                        })?;
+                let count = refs
+                    .counts
+                    .get_mut(&root)
+                    .ok_or_else(|| corrupt(format!("untracked branch root {root}")))?;
                 *count += 1;
                 *refs.pins.entry(root).or_insert(0) += 1;
             }
@@ -1394,9 +1376,7 @@ impl PersistentBTree {
                     Ok(PageBytes::Owned(bytes.to_vec()))
                 }
             })?
-            .ok_or_else(|| VsdbError::Corrupt {
-                detail: format!("missing B+ tree object {id}"),
-            })
+            .ok_or_else(|| corrupt(format!("missing B+ tree object {id}")))
     }
 
     fn with_checked_page<T>(
@@ -1410,9 +1390,7 @@ impl PersistentBTree {
                 page.check_id(id)?;
                 // A deletion may temporarily allocate an empty leaf or a one-child root.
                 if page.len == 0 && !matches!(raw, PageBytes::Borrowed(_)) {
-                    return Err(VsdbError::Corrupt {
-                        detail: format!("empty committed B+ tree page {id}"),
-                    });
+                    return Err(corrupt(format!("empty committed B+ tree page {id}")));
                 }
                 // Every child and value-blob edge must have a reference count.
                 // A malformed committed page can name a well-formed but
@@ -1422,11 +1400,9 @@ impl PersistentBTree {
                 if refs.ready {
                     for child in page.edges() {
                         if !refs.counts.contains_key(&child) {
-                            return Err(VsdbError::Corrupt {
-                                detail: format!(
-                                    "untracked child {child} on B+ tree page {id}"
-                                ),
-                            });
+                            return Err(corrupt(format!(
+                                "untracked child {child} on B+ tree page {id}"
+                            )));
                         }
                     }
                 }
@@ -2268,16 +2244,14 @@ pub(super) fn count_nodes_with(
             continue;
         }
         if let Some(node) = counts.get_mut(&id) {
-            node.ref_count = node.ref_count.checked_add(owners).ok_or_else(|| {
-                VsdbError::Corrupt {
-                    detail: "B+ tree reference count overflow".into(),
-                }
-            })?;
+            node.ref_count = node
+                .ref_count
+                .checked_add(owners)
+                .ok_or_else(|| corrupt("B+ tree reference count overflow"))?;
             continue;
         }
-        let children = load_children(id)?.ok_or_else(|| VsdbError::Corrupt {
-            detail: format!("missing reachable B+ tree node {id}"),
-        })?;
+        let children = load_children(id)?
+            .ok_or_else(|| corrupt(format!("missing reachable B+ tree node {id}")))?;
         queue.extend(children.iter().map(|&child| (child, 1)));
         counts.insert(
             id,
@@ -2311,9 +2285,7 @@ impl TreeReadState {
         for &root in roots.iter().filter(|&&root| root != EMPTY_ROOT) {
             assert!(refs.ready, "snapshot requires initialized tree references");
             if !refs.counts.contains_key(&root) {
-                return Err(VsdbError::Corrupt {
-                    detail: format!("untracked snapshot root {root}"),
-                });
+                return Err(corrupt(format!("untracked snapshot root {root}")));
             }
         }
         for &root in roots.iter().filter(|&&root| root != EMPTY_ROOT) {

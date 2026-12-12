@@ -5,7 +5,7 @@ use super::{
     CLASS_MASK, EMPTY_ROOT, LeafVal, MapxRawReader, NodeId, NodeView, PersistentBTree,
     TreeRuntime, try_read_cached_reader_arc, try_read_object,
 };
-use crate::common::error::{Result, VsdbError};
+use crate::common::{corrupt, error::Result};
 use std::{cmp::Ordering, marker::PhantomData, sync::Arc};
 
 /// A single difference between two tree versions, as stored bytes
@@ -152,9 +152,7 @@ fn committed_page(raw: &[u8], id: NodeId) -> Result<NodeView<'_>> {
     let page = NodeView::open(raw)?;
     page.check_id(id)?;
     if page.len == 0 {
-        return Err(VsdbError::Corrupt {
-            detail: format!("empty committed B+ tree page {id}"),
-        });
+        return Err(corrupt(format!("empty committed B+ tree page {id}")));
     }
     Ok(page)
 }

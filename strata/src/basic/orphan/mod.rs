@@ -21,7 +21,7 @@ mod test;
 use crate::{
     ValueEnDe,
     basic::mapx_ord_rawkey::{self, MapxOrdRawKey},
-    common::{InstanceId, Namespace, SingleMap, error::Result},
+    common::{InstanceId, Namespace, SingleMap, corrupt, error::Result},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,9 +60,7 @@ impl<T> Orphan<T> {
     fn open_frame(frame: crate::common::PrefixFrame<'_>) -> Result<Self> {
         let inner: MapxOrdRawKey<T> = crate::common::basic_inner(frame)?;
         if !SingleMap::raw(&inner).try_contains_key([])? {
-            return Err(crate::VsdbError::Corrupt {
-                detail: "missing orphan value".into(),
-            });
+            return Err(corrupt("missing orphan value"));
         }
         Ok(Self { inner })
     }
@@ -135,9 +133,7 @@ where
     /// If an engine-level write fails.
     pub fn clone_in(&self, ns: &Namespace) -> Result<Self> {
         if !self.raw().try_contains_key([])? {
-            return Err(crate::VsdbError::Corrupt {
-                detail: "missing orphan value".into(),
-            });
+            return Err(corrupt("missing orphan value"));
         }
         Ok(Self {
             inner: self.inner.clone_in(ns)?,
@@ -180,12 +176,10 @@ where
 
     pub fn update<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> Result<R> {
         crate::common::ensure_writable(&self.namespace(), "value update")?;
-        let inner =
-            self.inner
-                .try_get_mut(&[])?
-                .ok_or_else(|| crate::VsdbError::Corrupt {
-                    detail: "missing orphan value".into(),
-                })?;
+        let inner = self
+            .inner
+            .try_get_mut(&[])?
+            .ok_or_else(|| corrupt("missing orphan value"))?;
         let mut guard = ValueMut { inner };
         let result = f(&mut guard);
         guard.commit()?;

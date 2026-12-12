@@ -98,9 +98,7 @@ pub(crate) fn load_versioned_meta<T>(id: InstanceId) -> Result<Vec<u8>> {
     }
 }
 
-pub(super) fn corrupt(msg: impl Into<String>) -> VsdbError {
-    VsdbError::Corrupt { detail: msg.into() }
-}
+pub(super) use crate::common::corrupt;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Header {

@@ -79,6 +79,13 @@ impl SingleMap for MapxRaw {
     }
 }
 
+/// Builds the [`VsdbError::Corrupt`] error for invalid persisted state.
+pub(crate) fn corrupt(detail: impl Into<String>) -> VsdbError {
+    VsdbError::Corrupt {
+        detail: detail.into(),
+    }
+}
+
 pub(crate) fn ensure_writable(ns: &Namespace, operation: &'static str) -> Result<()> {
     if ns.is_read_only() {
         Err(error::VsdbError::ReadOnly { operation })

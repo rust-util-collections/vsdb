@@ -7,13 +7,11 @@
 use super::{
     EMPTY_ROOT, LeafVal, MIN_KEYS, Node, NodeId, PersistentBTree, RemoveResult,
 };
-use crate::{Result, VsdbError};
+use crate::{Result, VsdbError, common::corrupt};
 use std::collections::HashSet;
 
 fn mismatched_siblings() -> VsdbError {
-    VsdbError::Corrupt {
-        detail: "B+ tree siblings have different node kinds".into(),
-    }
+    corrupt("B+ tree siblings have different node kinds")
 }
 
 impl PersistentBTree {
