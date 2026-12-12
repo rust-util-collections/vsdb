@@ -21,7 +21,7 @@
 //!   2. restore `.with_block_cache(Some(Arc::clone(pool)))`, then run
 //!      `cargo bench -p vsdb_core --bench cache_pool -- --baseline private`
 
-#[path = "../tests/common/scratch.rs"]
+#[path = "../../tools/dev/scratch.rs"]
 mod scratch;
 
 use criterion::{Criterion, criterion_group, criterion_main};

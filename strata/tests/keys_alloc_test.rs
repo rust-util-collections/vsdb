@@ -1,5 +1,5 @@
 //! Key iteration skips value bytes instead of copying them.
-#[path = "common/scratch.rs"]
+#[path = "../../tools/dev/scratch.rs"]
 mod scratch;
 
 use std::{

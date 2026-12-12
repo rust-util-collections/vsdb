@@ -2,7 +2,7 @@
 //! writer uses an unrelated prefix in the same namespace.
 #[path = "../../tools/dev/legacy_budget.rs"]
 mod legacy_budget;
-#[path = "../tests/common/scratch.rs"]
+#[path = "../../tools/dev/scratch.rs"]
 mod scratch;
 
 use criterion::{Criterion, criterion_group};

@@ -1,6 +1,6 @@
 #[path = "../../tools/dev/legacy_budget.rs"]
 mod legacy_budget;
-#[path = "../tests/common/scratch.rs"]
+#[path = "../../tools/dev/scratch.rs"]
 mod scratch;
 
 mod units;

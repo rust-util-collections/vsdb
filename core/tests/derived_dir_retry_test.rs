@@ -1,6 +1,6 @@
 //! A failed universe initialization keeps the configured selection, and path
 //! getters recover once a later API opens the universe with it.
-#[path = "common/scratch.rs"]
+#[path = "../../tools/dev/scratch.rs"]
 mod scratch;
 
 use std::{fs, panic::catch_unwind};

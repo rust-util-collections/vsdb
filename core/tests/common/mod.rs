@@ -1,4 +1,5 @@
-mod scratch;
+#[path = "../../../tools/dev/scratch.rs"]
+pub mod scratch;
 use parking_lot::Once;
 
 /// Configures a process-unique base directory before the first engine use.

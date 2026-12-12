@@ -5,7 +5,7 @@
 //! sub-scenarios run sequentially inside one body (same pattern as the
 //! other integration tests).
 
-#[path = "common/scratch.rs"]
+#[path = "../../tools/dev/scratch.rs"]
 mod scratch;
 
 use std::{

@@ -3,7 +3,7 @@
 //! Single `#[test]`: sub-scenarios share the process-global registry
 //! and base-dir freeze, so they run sequentially inside one body.
 
-#[path = "common/scratch.rs"]
+#[path = "../../tools/dev/scratch.rs"]
 mod scratch;
 
 use vsdb::{

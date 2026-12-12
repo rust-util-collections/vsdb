@@ -1,18 +1,11 @@
 //! Destroying a namespace whose explicit root was provisioned in advance.
 #![cfg(unix)]
 
-#[path = "common/scratch.rs"]
-mod scratch;
+mod common;
 
+use common::{scratch, setup};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
-use vsdb_core::{MapxRaw, Namespace, NamespaceOpts, VsdbOptions, vsdb_configure};
-
-fn setup() {
-    static INIT: parking_lot::Once = parking_lot::Once::new();
-    INIT.call_once(|| {
-        vsdb_configure(VsdbOptions::new(scratch::database_dir())).unwrap();
-    });
-}
+use vsdb_core::{MapxRaw, Namespace, NamespaceOpts};
 
 /// Makes the provisioned parent writable again even if an assertion fails,
 /// so the scratch directory can be removed.

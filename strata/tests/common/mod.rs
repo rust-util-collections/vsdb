@@ -1,3 +1,4 @@
+#[path = "../../../tools/dev/scratch.rs"]
 mod scratch;
 use parking_lot::Once;
 

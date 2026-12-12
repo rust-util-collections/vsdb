@@ -1,19 +1,12 @@
 //! Atomic publication across related raw map prefixes.
-#[path = "common/scratch.rs"]
-mod scratch;
+mod common;
 
+use common::{scratch, setup};
 use std::{fs, path::Path, process::Command};
 use vsdb_core::{
     InstanceId, MapxRaw, Namespace, NamespaceOpts, VsdbError, VsdbOptions,
     vsdb_configure,
 };
-
-fn setup() {
-    static INIT: parking_lot::Once = parking_lot::Once::new();
-    INIT.call_once(|| {
-        vsdb_configure(VsdbOptions::new(scratch::database_dir())).unwrap();
-    });
-}
 
 #[test]
 fn rejected_placement_does_not_modify_either_map() {

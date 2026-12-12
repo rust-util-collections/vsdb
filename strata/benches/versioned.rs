@@ -1,4 +1,4 @@
-#[path = "../tests/common/scratch.rs"]
+#[path = "../../tools/dev/scratch.rs"]
 mod scratch;
 
 use criterion::{Criterion, criterion_group};
