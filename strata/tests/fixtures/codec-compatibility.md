@@ -307,10 +307,14 @@ history = doc["versioned"]
 history["branch_names"].append("third")
 (root / "extra-branch.json").write_text(json.dumps(doc))
 history["branch_names"].pop()
+pending = history["pending_main_added"]
+history["pending_main_added"] = []
+(root / "inconsistent.json").write_text(json.dumps(doc))
+history["pending_main_added"] = pending
 history.update(feature_snapshot=history["main_entries"], pending_added=[], pending_removed=[])
 (root / "clean.json").write_text(json.dumps(doc))
 PY
-for case in extra-child extra-branch; do
+for case in extra-child extra-branch inconsistent; do
   if "$V20" import "$SCRATCH/$case.json" "$SCRATCH/incomplete" --resolve-last; then
     echo "unexpected import of $case" >&2
     exit 1
@@ -347,7 +351,11 @@ The directory comparison should produce no output. The separate
 inserts a masked key into a disposable parent after reopening to exercise
 the effect of a future write.
 
-The destination must be an absent fresh root; `import` refuses an existing path.
+The destination must be an absent fresh root. After the staged writer exits,
+`import` runs `verify-import` in a fresh process before renaming the directory.
+An inconsistent export, such as the missing pending edit above, must fail
+verification and leave the destination absent. The rename refuses to replace
+an existing path.
 The import result and head ID mapping are published inside that root as
 `vsdb-import-result.json`. Export rejects histories with intermediate main
 commits or parent relationships that this rehearsal cannot represent. A rejected

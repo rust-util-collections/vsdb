@@ -1635,7 +1635,7 @@ fn import_stage(
     };
     write_json(&import_result_path(fresh_base), &result)?;
     println!(
-        "v20 imported {} path rows ({} collision groups resolved) into {}",
+        "v20 staged {} path rows ({} collision groups resolved) in {}",
         doc.paths.len(),
         collisions.len(),
         fresh_base.display()
@@ -1667,10 +1667,21 @@ fn import_export(export_path: &Path, fresh_base: &Path, resolve: bool) -> Result
         }
     }).ok_or("unable to allocate staging directory")??;
     let result = (|| -> Result<(), Box<dyn Error>> {
-        let mut command = std::process::Command::new(std::env::current_exe()?);
+        let exe = std::env::current_exe()?;
+        let mut command = std::process::Command::new(&exe);
         command.arg("import-stage").arg(export_path).arg(&staging);
         if resolve { command.arg("--resolve-last"); }
         if !command.status()?.success() { return Err("staged import failed".into()); }
+        // Verify the persisted image in a fresh process. Both the writer and
+        // reader must have released the staged universe before the rename.
+        let verified = std::process::Command::new(exe)
+            .arg("verify-import")
+            .arg(export_path)
+            .arg(&staging)
+            .status()?;
+        if !verified.success() {
+            return Err("staged import verification failed".into());
+        }
         publish_directory(&staging, fresh_base)?;
         Ok(())
     })();
