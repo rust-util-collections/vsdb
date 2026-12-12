@@ -357,33 +357,8 @@ macro_rules! impl_lossless_value {
 // readable.
 macro_rules! serde_key_value_codecs {
     ($($ty:ty),+ $(,)?) => {$(
-        impl PostcardKeySerde for $ty {}
-        impl PostcardValueSerde for $ty {}
-        impl KeyEnDe for $ty {
-            fn encode_key_into(&self, dst: &mut Vec<u8>) -> Result<()> {
-                encode_postcard_key_into(self, dst)
-            }
-            fn with_encoded_key<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-                with_postcard_key(self, f)
-            }
-            fn try_with_encoded_key<R>(
-                &self,
-                f: impl FnOnce(&[u8]) -> Result<R>,
-            ) -> Result<R> {
-                try_with_postcard_key(self, f)
-            }
-            fn decode_key(bytes: &[u8]) -> Result<Self> {
-                decode_postcard_exact(bytes)
-            }
-        }
-        impl ValueEnDe for $ty {
-            fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
-                encode_postcard_value_into(self, dst)
-            }
-            fn decode_value(bytes: &[u8]) -> Result<Self> {
-                decode_postcard_exact(bytes)
-            }
-        }
+        crate::impl_canonical_key!($ty);
+        crate::impl_lossless_value!($ty);
     )+};
 }
 serde_key_value_codecs!(
@@ -410,20 +385,8 @@ serde_key_value_codecs!(
     SocketAddrV4
 );
 
-macro_rules! serde_value_codecs {
-    ($($ty:ty),+ $(,)?) => {$(
-        impl PostcardValueSerde for $ty {}
-        impl ValueEnDe for $ty {
-            fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
-                encode_postcard_value_into(self, dst)
-            }
-            fn decode_value(bytes: &[u8]) -> Result<Self> {
-                decode_postcard_exact(bytes)
-            }
-        }
-    )+};
-}
-serde_value_codecs!(f32, f64);
+crate::impl_lossless_value!(f32);
+crate::impl_lossless_value!(f64);
 
 // Containers keep the v19 postcard framing and reuse the element codec's
 // postcard-serde identity. The `Postcard*Serde` marker keeps that composition
@@ -511,15 +474,7 @@ impl<T: ValueEnDe> ValueEnDe for RefCell<T> {
 impl<T: PostcardValueSerde> PostcardValueSerde for RefCell<T> {}
 
 // A raw map handle is a value in its own right, reusing its v19 serialization.
-impl PostcardValueSerde for vsdb_core::MapxRaw {}
-impl ValueEnDe for vsdb_core::MapxRaw {
-    fn encode_value_into(&self, dst: &mut Vec<u8>) -> Result<()> {
-        encode_postcard_value_into(self, dst)
-    }
-    fn decode_value(bytes: &[u8]) -> Result<Self> {
-        decode_postcard_exact(bytes)
-    }
-}
+crate::impl_lossless_value!(vsdb_core::MapxRaw);
 
 /// Resolves an exact query using its owning key's encoding. An invalid
 /// fixed-array length returns `None` before calling the storage operation.
